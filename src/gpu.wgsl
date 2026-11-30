@@ -290,7 +290,15 @@ fn icotable_inverse_orient(separation: vec3<f32>, q_a: vec4<f32>, q_b: vec4<f32>
 
 // --- Pair energy (lookup.rs Lookup6D::pair_energy) ---
 
+/// No component is NaN or ±∞: its exponent bits aren't all ones.
+fn icotable_finite(v: vec3<f32>) -> bool {
+    let exponent = bitcast<vec3<u32>>(v) & vec3<u32>(0x7F800000u);
+    return all(exponent != vec3<u32>(0x7F800000u));
+}
+
 /// Σ C·exp(−κr)/r^p over the tail records (the prefactor is folded into C).
+/// Each term is scaled by 1/r once per power, as the CPU's powi is exact,
+/// and so that no intermediate overflows when the term itself is finite.
 fn icotable_tail_energy(r: f32) -> f32 {
     let start = icotable_word(ICOTABLE_H_TAIL);
     let n = icotable_word(ICOTABLE_H_N_TAIL);
@@ -298,29 +306,25 @@ fn icotable_tail_energy(r: f32) -> f32 {
     var sum = 0.0;
     for (var t = 0u; t < n; t++) {
         let at = start + ICOTABLE_TAIL_LEN * t;
-        let c = bitcast<f32>(icotable_word(at));
         let kappa = bitcast<f32>(icotable_word(at + 1u));
-        sum += c * exp(-kappa * r) * icotable_powi(inv_r, icotable_word(at + 2u));
+        var term = bitcast<f32>(icotable_word(at)) * exp(-kappa * r);
+        for (var k = 0u; k < icotable_word(at + 2u); k++) { term *= inv_r; }
+        sum += term;
     }
     return sum;
 }
 
-/// x^n by multiplication: exact like the CPU's powi, where WGSL's pow is
-/// exp2(n·log2 r) with implementation-defined error.
-fn icotable_powi(x: f32, n: u32) -> f32 {
-    var p = 1.0;
-    for (var k = 0u; k < n; k++) { p *= x; }
-    return p;
-}
 
 /// Energy of a rigid pair from B's lab-frame offset (b − a) and both lab
 /// orientations, as the CPU's pair_energy: repulsive below rmin, so bodies
 /// can't pass through each other, and the tail beyond rmax. The CPU panics on
 /// a NaN separation; here it is a wall. β must be positive, as on the CPU.
 fn icotable_pair_energy(separation: vec3<f32>, q_a: vec4<f32>, q_b: vec4<f32>, beta: f32) -> IcotableValue {
+    // Checked on the bits, before any arithmetic: WGSL lets a NaN or ∞
+    // result be anything, so a comparison after it can't be trusted.
+    if !icotable_finite(separation) { return icotable_repulsive(); }
     let r = length(separation);
-    // Negated so NaN lands on the wall instead of reading the contact bin.
-    if !(r >= icotable_header_f32(ICOTABLE_H_RMIN)) { return icotable_repulsive(); }
+    if r < icotable_header_f32(ICOTABLE_H_RMIN) { return icotable_repulsive(); }
     if r > icotable_header_f32(ICOTABLE_H_RMAX) { return icotable_value(icotable_tail_energy(r)); }
     let forward = icotable_ordered(separation, q_a, q_b, beta);
     if icotable_word(ICOTABLE_H_EXCHANGE) == 0u { return forward; }
@@ -333,10 +337,13 @@ fn icotable_ordered(separation: vec3<f32>, q_a: vec4<f32>, q_b: vec4<f32>, beta:
 }
 
 /// The two lookup orders of an exchange table as equally likely stencils,
-/// as boltzmann.rs combine with weights ½, ½, shifted by the lower energy so
-/// deep wells don't overflow. A wall's 1e30 underflows its exponential, so it
-/// carries no weight, and two walls stay a wall.
+/// as boltzmann.rs combine with weights ½, ½: shifted by the lower energy so
+/// deep wells don't overflow. A wall carries no weight; the flags decide
+/// that, so the 1e30 sentinel never enters the arithmetic, whatever β is.
 fn icotable_combine_orders(a: IcotableValue, b: IcotableValue, beta: f32) -> IcotableValue {
+    if a.repulsive == 1u && b.repulsive == 1u { return icotable_repulsive(); }
+    if a.repulsive == 1u { return icotable_value(b.energy + log(2.0) / beta); }
+    if b.repulsive == 1u { return icotable_value(a.energy + log(2.0) / beta); }
     let low = min(a.energy, b.energy);
     let sum = 0.5 * (1.0 + exp(-beta * abs(a.energy - b.energy)));
     return icotable_value(low - log(sum) / beta);

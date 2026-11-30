@@ -53,6 +53,8 @@ const H_EXCHANGE: usize = 10;
 const H_HALF: usize = 11;
 const HEADER_LEN: usize = 12;
 const TAIL_LEN: usize = 3;
+/// Highest tail power the GPU evaluates (one multiply each).
+const MAX_TAIL_POWER: u32 = 32;
 /// Fields as returned by `FaceGrid::pack`.
 const LEVEL_LEN: usize = 7;
 
@@ -244,6 +246,12 @@ fn write_metadata(words: &mut Vec<u32>, table: &Table6DAdaptive<f32>) -> Result<
         ensure!(
             coefficient.is_finite() && kappa.is_finite(),
             "tail term {coefficient}·exp(−{kappa}·r) is not finite in f32"
+        );
+        // The shader multiplies once per power; bound its work.
+        ensure!(
+            t.power <= MAX_TAIL_POWER,
+            "tail power {} exceeds the GPU's {MAX_TAIL_POWER}",
+            t.power
         );
         words.extend([coefficient.to_bits(), kappa.to_bits(), t.power]);
     }
@@ -894,16 +902,64 @@ mod tests {
         assert!(GpuTable::new(&zero_dr).is_err(), "zero dr packed");
     }
 
-    /// A growing tail (κ < 0) overflows f32 where the CPU's f64 stays finite,
-    /// and a huge power would loop for billions of steps on the GPU; neither
-    /// is physical, so both are invalid metadata for CPU and GPU alike.
+    /// A growing tail (κ < 0) is invalid everywhere. High powers stay valid
+    /// on the CPU (r^-17 decays fine); only GPU packing bounds them, since
+    /// the shader loops once per power.
     #[test]
-    fn unphysical_tails_are_rejected() {
-        for term in [tail_term(1.0, -1.0, 1), tail_term(1.0, 0.1, 1000)] {
-            let table = with_tail(anisotropic_table(1e-9), vec![term]);
-            assert!(table.validate_metadata().is_err());
-            assert!(GpuTable::new(&table).is_err());
+    fn tails_valid_on_the_cpu_and_bounded_on_the_gpu() {
+        let growing = with_tail(anisotropic_table(1e-9), vec![tail_term(1.0, -1.0, 1)]);
+        assert!(growing.validate_metadata().is_err());
+        assert!(GpuTable::new(&growing).is_err());
+        let steep = with_tail(anisotropic_table(1e-9), vec![tail_term(1.0, 0.1, 17)]);
+        assert!(steep.validate_metadata().is_ok());
+        assert!(GpuTable::new(&steep).is_ok());
+        let absurd = with_tail(anisotropic_table(1e-9), vec![tail_term(1.0, 0.1, 1000)]);
+        assert!(absurd.validate_metadata().is_ok());
+        assert!(GpuTable::new(&absurd).is_err());
+    }
+
+    /// Nearest-vertex slabs, 2 kJ/mol or a wall: one blocked order must give
+    /// 2 + ln2/β (6.9e29 at β = 1e-30, finite), however tiny or large β is;
+    /// a wall's sentinel must never enter the Boltzmann sum.
+    #[test]
+    fn one_blocked_order_at_extreme_beta() {
+        let mut table = anisotropic_table(5.0);
+        for u in table.data.iter_mut() {
+            *u = if *u > 3.0 { f32::INFINITY } else { 2.0 };
         }
+        let table = with_point_group(table, crate::PointGroup::Exchange);
+        let pairs = random_pairs(2000, 5.5, 10.0, 31);
+        for beta in [1e-30, 1e10] {
+            assert_pairs_match_cpu(&table, &pairs, beta);
+        }
+    }
+
+    /// C·r^-16 with C = 1e-30 is 1.53e13 at r = 0.002, but (1/r)^16 alone
+    /// overflows f32; the tail must stay in range term by term.
+    #[test]
+    fn steep_tail_with_tiny_coefficient_stays_finite() {
+        let Some(gpu) = runner_with(PAIR_MAIN) else {
+            return;
+        };
+        let mut builder = AdaptiveBuilder::new(5e-4, 1.5e-3, 5e-4, std::f64::consts::TAU / 4.0, 1, 1e10, 0.4);
+        for ri in 0..builder.n_r() {
+            let n_v = builder.current_n_vertices();
+            for oi in 0..builder.n_omega() {
+                builder.set_slab(ri, oi, &vec![0.0; n_v * n_v]);
+            }
+            builder.finish_r_slice(ri);
+        }
+        // with_tail multiplies by its prefactor of 2.5.
+        let table = with_tail(builder.build(), vec![tail_term(4e-31, 0.0, 16)]);
+        let id = crate::UnitQuaternion::identity();
+        let pair = (Vector3::new(0.0, 0.0, 0.002), id, id);
+        let packed = GpuTable::new(&table).unwrap();
+        let [(energy, repulsive)] = gpu_pair_energies(&gpu, &packed, &[pair], 0.4)[..] else {
+            panic!("one result")
+        };
+        let by_hand = 1e-30 / 0.002f64.powi(16);
+        assert!(!repulsive, "{energy}");
+        approx::assert_relative_eq!(energy as f64, by_hand, max_relative = 1e-5);
     }
 
     /// Exchange walls at extreme β, on a table with several

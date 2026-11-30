@@ -532,13 +532,11 @@ impl TableMetadata {
         if !self.tail_terms.is_empty() && self.electric_prefactor.is_none() {
             anyhow::bail!("tail correction terms present but electric_prefactor is missing");
         }
-        // Tails decay (κ ≥ 0) with small powers; anything else is corrupt data,
-        // and a huge power would be a near-endless loop on the GPU.
-        const MAX_POWER: u32 = 16;
+        // Tails decay (κ ≥ 0); anything else is corrupt data.
         for t in &self.tail_terms {
             let decays = t.kappa.is_finite() && t.kappa >= 0.0;
             anyhow::ensure!(
-                decays && t.coefficient.is_finite() && t.power <= MAX_POWER,
+                decays && t.coefficient.is_finite(),
                 "tail term {}·exp(−{}·r)/r^{} is not a decaying tail",
                 t.coefficient,
                 t.kappa,
