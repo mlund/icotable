@@ -275,7 +275,7 @@ impl<T: num_traits::Float + Serialize + serde::de::DeserializeOwned> Table6DAdap
     }
 
     /// Lookups derive bin indices from these, so they must agree with the counts.
-    fn check_grid(&self) -> Result<()> {
+    pub(crate) fn check_grid(&self) -> Result<()> {
         let positive = |x: f64| x.is_finite() && x > 0.0;
         ensure!(
             self.rmin.is_finite() && self.rmax > self.rmin && positive(self.dr),
@@ -296,7 +296,7 @@ impl<T: num_traits::Float + Serialize + serde::de::DeserializeOwned> Table6DAdap
     }
 
     /// Checked arithmetic: inputs are untrusted, and `usize` is 32-bit on WASM.
-    fn check_slabs(&self) -> Result<()> {
+    pub(crate) fn check_slabs(&self) -> Result<()> {
         let n_slabs = self
             .n_r
             .checked_mul(self.n_omega)

@@ -392,7 +392,7 @@ impl FaceGrid {
     /// layout) and returns the level record: vertex count, grid size, then
     /// the word offsets of cell starts, cell vertex ids, adjacency starts and
     /// face vertex triples, and the float offset of the vertex positions.
-    pub(crate) fn pack(&self, words: &mut Vec<u32>, floats: &mut Vec<f32>) -> [u32; 7] {
+    pub(crate) fn pack(&self, words: &mut Vec<u32>) -> [u32; 7] {
         let mut append = |values: &mut dyn Iterator<Item = u32>| {
             let offset = words.len() as u32;
             words.extend(values);
@@ -402,8 +402,14 @@ impl FaceGrid {
         let cell_vertices = append(&mut self.vertex_ids.iter().map(|&v| v as u32));
         let adjacency = append(&mut self.adj_offsets.iter().copied());
         let faces = append(&mut self.adj_faces.iter().flat_map(|f| f.face.map(|v| v as u32)));
-        let positions = floats.len() as u32;
-        floats.extend(self.vertices.iter().flatten().map(|&x| x as f32));
+        // As f32 bits: the locator needs full precision whatever the energies'.
+        let positions = append(
+            &mut self
+                .vertices
+                .iter()
+                .flatten()
+                .map(|&x| (x as f32).to_bits()),
+        );
         let n_vertices = self.vertices.len() as u32;
         let grid = self.grid_size as u32;
         [
@@ -525,6 +531,17 @@ impl TableMetadata {
     pub fn validate(&self) -> Result<()> {
         if !self.tail_terms.is_empty() && self.electric_prefactor.is_none() {
             anyhow::bail!("tail correction terms present but electric_prefactor is missing");
+        }
+        // Tails decay (κ ≥ 0); anything else is corrupt data.
+        for t in &self.tail_terms {
+            let decays = t.kappa.is_finite() && t.kappa >= 0.0;
+            anyhow::ensure!(
+                decays && t.coefficient.is_finite(),
+                "tail term {}·exp(−{}·r)/r^{} is not a decaying tail",
+                t.coefficient,
+                t.kappa,
+                t.power
+            );
         }
         Ok(())
     }
