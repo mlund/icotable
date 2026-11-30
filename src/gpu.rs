@@ -1,21 +1,25 @@
 //! GPU port of [`Table6DAdaptive`] lookups: packed buffers plus WGSL.
 //!
-//! The table is flattened into one `u32` and one `f32` array, since WebGPU
-//! allows only a few storage buffers per shader. The WGSL from [`wgsl`] reads
-//! them through two functions the caller defines, so it fixes no bindings:
+//! The table is flattened into two `u32` arrays, since WebGPU allows only a
+//! few storage buffers per shader. The WGSL from [`wgsl`] reads them through
+//! two functions the caller defines, so it fixes no bindings, and a caller
+//! may split the (large) energies over several:
 //!
 //! ```wgsl
 //! @group(0) @binding(0) var<storage, read> words: array<u32>;
-//! @group(0) @binding(1) var<storage, read> floats: array<f32>;
+//! @group(0) @binding(1) var<storage, read> energies: array<u32>;
 //! fn icotable_word(i: u32) -> u32 { return words[i]; }
-//! fn icotable_float(i: u32) -> f32 { return floats[i]; }
+//! fn icotable_energy_word(i: u32) -> u32 { return energies[i]; }
 //! ```
 //!
 //! Word layout: a header (`HEADER_LEN` words, see the `H_*` indices), one
-//! slab record of two words per (R, ω) slab, then one level record of
-//! `LEVEL_LEN` words per mesh level, followed by the levels' grid arrays.
-//! Floats hold the slab energies (indexed by slab offsets as on the CPU),
-//! then the levels' vertex positions.
+//! slab record of two words per (R, ω) slab, the tail records, then one
+//! level record of `LEVEL_LEN` words per mesh level, followed by the levels'
+//! grid arrays and vertex positions (f32 bits).
+//! Energies hold the mesh slab energies, indexed by slab offsets as on the
+//! CPU: one f32 per word, or two f16 per word (low half first). They are u32
+//! because two f16 stored as one f32 can read back as a NaN or a flushed
+//! denormal.
 //!
 //! The lookup runs in f32. It agrees with the CPU except in rare edge cases:
 //! directions within ~1e-3 rad of a body's −z axis (where ω is ill-defined
@@ -23,7 +27,9 @@
 //! edge, and near-ties between nearest vertices.
 
 use crate::adaptive::{SlabResolution, Table6DAdaptive};
+use crate::PointGroup;
 use anyhow::{anyhow, ensure, Result};
+use half::f16;
 
 /// Energies at or above this are repulsive. WGSL may not represent infinity,
 /// so packing replaces +∞ and larger values by it.
@@ -37,7 +43,16 @@ const H_DR: usize = 4;
 const H_OMEGA_STEP: usize = 5;
 const H_SLABS: usize = 6;
 const H_LEVELS: usize = 7;
-const HEADER_LEN: usize = 8;
+/// Start and count of the tail records: three words each, the coefficient
+/// (times the electric prefactor) and κ as f32 bits, then the power.
+const H_TAIL: usize = 8;
+const H_N_TAIL: usize = 9;
+/// 1 for an exchange-symmetric table, whose two lookup orders are combined.
+const H_EXCHANGE: usize = 10;
+/// 1 when energies are packed as f16 pairs.
+const H_HALF: usize = 11;
+const HEADER_LEN: usize = 12;
+const TAIL_LEN: usize = 3;
 /// Fields as returned by `FaceGrid::pack`.
 const LEVEL_LEN: usize = 7;
 
@@ -62,6 +77,11 @@ pub fn wgsl() -> String {
         ("H_OMEGA_STEP", H_OMEGA_STEP as u32),
         ("H_SLABS", H_SLABS as u32),
         ("H_LEVELS", H_LEVELS as u32),
+        ("H_TAIL", H_TAIL as u32),
+        ("H_N_TAIL", H_N_TAIL as u32),
+        ("H_EXCHANGE", H_EXCHANGE as u32),
+        ("H_HALF", H_HALF as u32),
+        ("TAIL_LEN", TAIL_LEN as u32),
         ("LEVEL_LEN", LEVEL_LEN as u32),
         ("KIND_REPULSIVE", KIND_REPULSIVE),
         ("KIND_SCALAR", KIND_SCALAR),
@@ -75,25 +95,73 @@ pub fn wgsl() -> String {
         .map(|(name, value)| format!("const ICOTABLE_{name}: u32 = {value}u;\n"))
         .collect();
     prelude += &format!("const ICOTABLE_REPULSIVE: f32 = {REPULSIVE:e};\n");
+    prelude += &format!("const ICOTABLE_HALF_MAX: f32 = {:e};\n", f16::MAX.to_f32());
     prelude + include_str!("gpu.wgsl")
 }
 
+/// How mesh slab energies are stored on the GPU. The lookup itself runs in
+/// f32 either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Precision {
+    /// Full precision; the default.
+    #[default]
+    F32,
+    /// Half the memory, for tables over the GPU's binding limits. Values
+    /// carry f16 rounding (2⁻¹¹ relative); those rounding to the f16 maximum,
+    /// 65504 (so from about 65496), are repulsive. Read with WGSL's core `unpack2x16float`, so no `shader-f16`.
+    F16,
+}
+
 /// A table packed for the GPU; upload both arrays as storage buffers. Large
-/// tables can exceed WebGPU's default 128 MiB binding limit, so check
-/// `floats.len() * 4` against the adapter's `max_storage_buffer_binding_size`.
+/// tables can exceed WebGPU's default 128 MiB binding limit, so check both
+/// arrays' byte sizes against the adapter's `max_storage_buffer_binding_size`.
+/// Energies dominate: split them or use [`Precision::F16`].
+///
+/// Read-only, so the arrays can't disagree with the header that tells the
+/// shader how energies are packed.
 #[derive(Clone, Debug)]
 pub struct GpuTable {
-    /// Header, slab records, level records and locator grids.
-    pub words: Vec<u32>,
-    /// Slab energies, then mesh vertex positions.
-    pub floats: Vec<f32>,
+    words: Vec<u32>,
+    energies: Vec<u32>,
 }
 
 impl GpuTable {
-    /// Fails for tables on the lattice subdivision, whose locator has no GPU
-    /// port yet, and for tables holding NaN or −∞, which would otherwise pass
-    /// as repulsive and hide broken data.
+    /// Header, slab and level records, tail terms, locator grids and vertex
+    /// positions.
+    pub fn words(&self) -> &[u32] {
+        &self.words
+    }
+
+    /// Mesh slab energies at [`Self::precision`]; at least one word, as
+    /// WebGPU rejects empty bindings.
+    pub fn energies(&self) -> &[u32] {
+        &self.energies
+    }
+
+    /// How [`Self::energies`] is packed.
+    pub fn precision(&self) -> Precision {
+        // From the header, the one place the shader reads it.
+        if self.words[H_HALF] == 0 {
+            Precision::F32
+        } else {
+            Precision::F16
+        }
+    }
+
+    /// As [`Self::new_with`] at f32.
     pub fn new(table: &Table6DAdaptive<f32>) -> Result<Self> {
+        Self::new_with(table, Precision::F32)
+    }
+
+    /// Fails for an inconsistent grid or slab layout, for tables on the
+    /// lattice subdivision, whose locator has no GPU port yet, for tables
+    /// holding NaN or −∞, which would otherwise pass as
+    /// repulsive and hide broken data, at f16 for energies below −65504,
+    /// which it can't represent, and for tail coefficients beyond f32.
+    pub fn new_with(table: &Table6DAdaptive<f32>, precision: Precision) -> Result<Self> {
+        // As on load: the shader trusts the grid and slab offsets blindly.
+        table.check_grid()?;
+        table.check_slabs()?;
         let scalars = table.slab_res.iter().filter_map(|res| match res {
             SlabResolution::Scalar(u) => Some(*u),
             _ => None,
@@ -103,13 +171,15 @@ impl GpuTable {
             !table.data.iter().copied().chain(scalars).any(invalid),
             "table holds NaN or -inf energies"
         );
+        let energies = pack_energies(&table.data, precision)?;
         let mut words = vec![0u32; HEADER_LEN];
-        let mut floats: Vec<f32> = table.data.iter().map(|&u| sanitize(u)).collect();
         write_header(&mut words, table);
+        words[H_HALF] = u32::from(precision == Precision::F16);
         words[H_SLABS] = words.len() as u32;
         for (res, &offset) in table.slab_res.iter().zip(&table.slab_offsets) {
             words.extend(slab_record(res, offset));
         }
+        write_metadata(&mut words, table)?;
         words[H_LEVELS] = words.len() as u32;
         let levels_start = words.len();
         words.resize(levels_start + LEVEL_LEN * table.levels.len(), 0);
@@ -117,12 +187,36 @@ impl GpuTable {
             let grid = level
                 .face_grid()
                 .ok_or_else(|| anyhow!("GPU lookup supports only the geodesic subdivision"))?;
-            let record = grid.pack(&mut words, &mut floats);
+            let record = grid.pack(&mut words);
             let at = levels_start + LEVEL_LEN * i;
             words[at..at + LEVEL_LEN].copy_from_slice(&record);
         }
-        Ok(Self { words, floats })
+        Ok(Self { words, energies })
     }
+}
+
+/// Never empty: WebGPU rejects zero-size bindings, and an all-scalar table
+/// has no mesh energies.
+fn pack_energies(data: &[f32], precision: Precision) -> Result<Vec<u32>> {
+    let mut packed: Vec<u32> = match precision {
+        Precision::F32 => data.iter().map(|&u| sanitize(u).to_bits()).collect(),
+        Precision::F16 => {
+            let lowest = -f16::MAX.to_f32();
+            ensure!(
+                data.iter().all(|&u| u >= lowest),
+                "energies below {lowest} don't fit in f16"
+            );
+            // At or above f16::MAX is the wall; clamping first keeps it finite.
+            let half = |u: f32| f16::from_f32(u.min(f16::MAX.to_f32())).to_bits() as u32;
+            data.chunks(2)
+                .map(|pair| half(pair[0]) | pair.get(1).map_or(0, |&u| half(u)) << 16)
+                .collect()
+        }
+    };
+    if packed.is_empty() {
+        packed.push(0);
+    }
+    Ok(packed)
 }
 
 fn write_header(words: &mut [u32], table: &Table6DAdaptive<f32>) {
@@ -132,6 +226,28 @@ fn write_header(words: &mut [u32], table: &Table6DAdaptive<f32>) {
     words[H_RMAX] = (table.rmax as f32).to_bits();
     words[H_DR] = (table.dr as f32).to_bits();
     words[H_OMEGA_STEP] = (table.omega_step as f32).to_bits();
+}
+
+fn write_metadata(words: &mut Vec<u32>, table: &Table6DAdaptive<f32>) -> Result<()> {
+    let Some(meta) = &table.metadata else {
+        return Ok(());
+    };
+    // Terms without a prefactor are invalid on the CPU too.
+    meta.validate()?;
+    words[H_EXCHANGE] = u32::from(meta.point_group == PointGroup::Exchange);
+    let prefactor = meta.electric_prefactor.unwrap_or(0.0);
+    words[H_TAIL] = words.len() as u32;
+    words[H_N_TAIL] = meta.tail_terms.len() as u32;
+    for t in &meta.tail_terms {
+        let coefficient = (prefactor * t.coefficient) as f32;
+        let kappa = t.kappa as f32;
+        ensure!(
+            coefficient.is_finite() && kappa.is_finite(),
+            "tail term {coefficient}·exp(−{kappa}·r) is not finite in f32"
+        );
+        words.extend([coefficient.to_bits(), kappa.to_bits(), t.power]);
+    }
+    Ok(())
 }
 
 fn slab_record(res: &SlabResolution, offset: u32) -> [u32; 2] {
@@ -185,11 +301,11 @@ mod tests {
     /// Bindings shared by every test shader; each adds its own `main`.
     const BINDINGS: &str = "
         @group(0) @binding(0) var<storage, read> words: array<u32>;
-        @group(0) @binding(1) var<storage, read> floats: array<f32>;
+        @group(0) @binding(1) var<storage, read> energies: array<u32>;
         @group(0) @binding(2) var<storage, read> queries: array<vec4<f32>>;
         @group(0) @binding(3) var<storage, read_write> out: array<f32>;
         fn icotable_word(i: u32) -> u32 { return words[i]; }
-        fn icotable_float(i: u32) -> f32 { return floats[i]; }
+        fn icotable_energy_word(i: u32) -> u32 { return energies[i]; }
     ";
 
     const LOOKUP_MAIN: &str = "
@@ -260,7 +376,7 @@ mod tests {
             let out_size = (n * width * 4) as u64;
             let none = wgpu::BufferUsages::empty();
             let words = self.storage(bytemuck::cast_slice(&table.words), none);
-            let floats = self.storage(bytemuck::cast_slice(&table.floats), none);
+            let energies = self.storage(bytemuck::cast_slice(&table.energies), none);
             let input = self.storage(bytemuck::cast_slice(packed), none);
             let out = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -286,7 +402,7 @@ mod tests {
                 layout: &layout,
                 entries: &[
                     entry(0, &words),
-                    entry(1, &floats),
+                    entry(1, &energies),
                     entry(2, &input),
                     entry(3, &out),
                 ],
@@ -402,17 +518,7 @@ mod tests {
         let results = gpu.run(&GpuTable::new(table).unwrap(), &queries);
         for ((r, w, a, b), (energy, repulsive)) in cases.iter().zip(results) {
             let expected = table.lookup_boltzmann(*r, *w, a, b, 0.4).energy;
-            if expected.is_infinite() {
-                assert!(repulsive, "r={r} ω={w}: GPU {energy}, CPU repulsive");
-            } else {
-                assert!(!repulsive, "r={r} ω={w}: GPU repulsive, CPU {expected}");
-                approx::assert_relative_eq!(
-                    energy as f64,
-                    expected,
-                    epsilon = 2e-4,
-                    max_relative = 1e-4
-                );
-            }
+            assert_agrees(energy, repulsive, expected, 2e-4, &format!("r={r} ω={w}"));
         }
     }
 
@@ -448,7 +554,7 @@ mod tests {
         fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let i = id.x;
             if 8u * i >= arrayLength(&out) { return; }
-            _ = icotable_word(0u) + u32(icotable_float(0u)); // keep the shared bindings
+            _ = icotable_word(0u) + icotable_energy_word(0u); // keep the shared bindings
             let p = icotable_inverse_orient(
                 queries[3u * i].xyz, queries[3u * i + 1u], queries[3u * i + 2u],
             );
@@ -462,32 +568,12 @@ mod tests {
     /// lab-frame poses look up the same entries on both.
     #[test]
     fn inverse_orient_matches_the_cpu() {
-        use crate::UnitQuaternion;
-        use rand::{Rng, SeedableRng};
         let Some(gpu) = runner_with(ORIENT_MAIN) else {
             return;
         };
-        let mut rng = rand::rngs::StdRng::seed_from_u64(5);
-        let mut turn =
-            || UnitQuaternion::from_scaled_axis(Vector3::from_fn(|_, _| rng.gen_range(-2.0..2.0)));
-        let cases: Vec<(Vector3, UnitQuaternion, UnitQuaternion)> = (0..1000)
-            .map(|i| {
-                let sep = Vector3::new((i as f64 * 0.7).sin(), (i as f64 * 1.3).cos(), 0.4) * 7.0;
-                (sep, turn(), turn())
-            })
-            .collect();
-        let packed: Vec<f32> = cases
-            .iter()
-            .flat_map(|(sep, qa, qb)| {
-                let (a, b) = (qa.quaternion(), qb.quaternion());
-                [
-                    sep.x, sep.y, sep.z, 0.0, a.i, a.j, a.k, a.w, b.i, b.j, b.k, b.w,
-                ]
-                .map(|x| x as f32)
-            })
-            .collect();
+        let cases = random_pairs(1000, 1.0, 9.0, 5);
         let table = GpuTable::new(&constant_table(1.0)).unwrap();
-        let out = gpu.run_raw(&table, &packed, cases.len(), 8);
+        let out = gpu.run_raw(&table, &pack_pairs(&cases, 0.0), cases.len(), 8);
         for ((sep, qa, qb), got) in cases.iter().zip(out.chunks(8)) {
             let (r, omega, dir_a, dir_b) = crate::inverse_orient(sep, qa, qb);
             approx::assert_relative_eq!(got[0] as f64, r, max_relative = 1e-5);
@@ -502,6 +588,248 @@ mod tests {
                 approx::assert_abs_diff_eq!(got[5 + k] as f64, dir_b[k], epsilon = 1e-4);
             }
         }
+    }
+
+    const PAIR_MAIN: &str = "
+        @compute @workgroup_size(64)
+        fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+            let i = id.x;
+            if 2u * i >= arrayLength(&out) { return; }
+            let s = queries[3u * i];
+            let v = icotable_pair_energy(s.xyz, queries[3u * i + 1u], queries[3u * i + 2u], s.w);
+            out[2u * i] = v.energy;
+            out[2u * i + 1u] = f32(v.repulsive);
+        }
+    ";
+
+    /// A lab-frame pair: B's offset from A and both orientations.
+    type Pair = (Vector3, crate::UnitQuaternion, crate::UnitQuaternion);
+
+    /// `icotable_pair_energy` on the GPU, as (energy, repulsive) per pair.
+    fn gpu_pair_energies(
+        gpu: &Runner,
+        table: &GpuTable,
+        pairs: &[Pair],
+        beta: f64,
+    ) -> Vec<(f32, bool)> {
+        let out = gpu.run_raw(table, &pack_pairs(pairs, beta), pairs.len(), 2);
+        out.chunks(2).map(|v| (v[0], v[1] != 0.0)).collect()
+    }
+
+    /// Three vec4 per pair: (separation, `w`), then both quaternions as
+    /// (i, j, k, w), the order the WGSL expects.
+    fn pack_pairs(pairs: &[Pair], w: f64) -> Vec<f32> {
+        pairs
+            .iter()
+            .flat_map(|(sep, qa, qb)| {
+                let (a, b) = (qa.quaternion(), qb.quaternion());
+                [
+                    sep.x, sep.y, sep.z, w, a.i, a.j, a.k, a.w, b.i, b.j, b.k, b.w,
+                ]
+                .map(|x| x as f32)
+            })
+            .collect()
+    }
+
+    /// The same repulsive verdict, and energies within `epsilon` (or 1e-4
+    /// relative).
+    fn assert_agrees(energy: f32, repulsive: bool, expected: f64, epsilon: f64, ctx: &str) {
+        if expected.is_infinite() {
+            assert!(repulsive, "{ctx}: GPU {energy}, CPU repulsive");
+        } else {
+            assert!(!repulsive, "{ctx}: GPU repulsive, CPU {expected}");
+            approx::assert_relative_eq!(
+                energy as f64,
+                expected,
+                epsilon = epsilon,
+                max_relative = 1e-4
+            );
+        }
+    }
+
+    /// GPU `icotable_pair_energy` agrees with CPU `Lookup6D::pair_energy` to
+    /// f32 precision.
+    fn assert_pairs_match_cpu(table: &Table6DAdaptive<f32>, pairs: &[Pair], beta: f64) {
+        assert_pairs_within(table, Precision::F32, 2e-4, pairs, beta);
+    }
+
+    fn assert_pairs_within(
+        table: &Table6DAdaptive<f32>,
+        precision: Precision,
+        epsilon: f64,
+        pairs: &[Pair],
+        beta: f64,
+    ) {
+        use crate::lookup::Lookup6D;
+        let Some(gpu) = runner_with(PAIR_MAIN) else {
+            return;
+        };
+        let packed = GpuTable::new_with(table, precision).unwrap();
+        let results = gpu_pair_energies(&gpu, &packed, pairs, beta);
+        for ((sep, qa, qb), (energy, repulsive)) in pairs.iter().zip(results) {
+            let expected = table.pair_energy(sep, qa, qb, beta).energy;
+            assert_agrees(
+                energy,
+                repulsive,
+                expected,
+                epsilon,
+                &format!("r={}", sep.norm()),
+            );
+        }
+    }
+
+    /// Random lab-frame pairs with separations spread over [r_lo, r_hi].
+    fn random_pairs(n: usize, r_lo: f64, r_hi: f64, seed: u64) -> Vec<Pair> {
+        use crate::UnitQuaternion;
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        (0..n)
+            .map(|_| {
+                let dir = Vector3::from_fn(|_, _| rng.gen_range(-1.0..1.0)).normalize();
+                let r = rng.gen_range(r_lo..r_hi);
+                let mut turn = || {
+                    UnitQuaternion::from_scaled_axis(Vector3::from_fn(|_, _| {
+                        rng.gen_range(-2.0..2.0)
+                    }))
+                };
+                (dir * r, turn(), turn())
+            })
+            .collect()
+    }
+
+    /// Bodies inside the table's start can't pass through each other.
+    #[test]
+    fn pair_below_rmin_is_repulsive() {
+        let table = anisotropic_table(1e-9);
+        assert_pairs_match_cpu(&table, &random_pairs(200, 0.5, 4.99, 11), 0.4);
+    }
+
+    fn tail_term(coefficient: f64, kappa: f64, power: u32) -> crate::TailCorrectionTerm {
+        crate::TailCorrectionTerm {
+            coefficient,
+            kappa,
+            power,
+        }
+    }
+
+    fn with_tail(
+        mut table: Table6DAdaptive<f32>,
+        terms: Vec<crate::TailCorrectionTerm>,
+    ) -> Table6DAdaptive<f32> {
+        let meta = table.metadata.get_or_insert_with(Default::default);
+        meta.tail_terms = terms;
+        meta.electric_prefactor = Some(2.5);
+        table
+    }
+
+    /// A NaN separation would pass both range checks and read the contact
+    /// bin; the CPU panics, so the GPU, which can't, must at least reject it.
+    #[test]
+    fn nan_separation_is_repulsive() {
+        let Some(gpu) = runner_with(PAIR_MAIN) else {
+            return;
+        };
+        // Its contact bin is finite, so reading it can't pass for a wall.
+        let table = GpuTable::new(&constant_table(2.5)).unwrap();
+        let id = crate::UnitQuaternion::identity();
+        let pair = (Vector3::new(f64::NAN, 0.0, 6.0), id, id);
+        let results = gpu_pair_energies(&gpu, &table, &[pair], 0.4);
+        assert!(results[0].1, "NaN gave {:?}", results[0]);
+    }
+
+    /// Beyond rmax the pair feels only the metadata's tail correction.
+    #[test]
+    fn pair_beyond_rmax_is_the_tail() {
+        let Some(gpu) = runner_with(PAIR_MAIN) else {
+            return;
+        };
+        let table = with_tail(anisotropic_table(1e-9), vec![tail_term(100.0, 0.1, 1)]);
+        let id = crate::UnitQuaternion::identity();
+        let pair = (Vector3::new(0.0, 0.0, 20.0), id, id);
+        let packed = GpuTable::new(&table).unwrap();
+        let [(energy, repulsive)] = gpu_pair_energies(&gpu, &packed, &[pair], 0.4)[..] else {
+            panic!("one result")
+        };
+        let by_hand = 2.5 * 100.0 * (-2.0_f64).exp() / 20.0;
+        assert!(!repulsive);
+        approx::assert_relative_eq!(energy as f64, by_hand, max_relative = 1e-6);
+
+        let two_terms = vec![tail_term(100.0, 0.1, 1), tail_term(-40.0, 0.0, 3)];
+        let table = with_tail(anisotropic_table(1e-9), two_terms);
+        assert_pairs_match_cpu(&table, &random_pairs(200, 10.01, 40.0, 12), 0.4);
+    }
+
+    fn with_point_group(
+        mut table: Table6DAdaptive<f32>,
+        point_group: crate::PointGroup,
+    ) -> Table6DAdaptive<f32> {
+        table
+            .metadata
+            .get_or_insert_with(Default::default)
+            .point_group = point_group;
+        table
+    }
+
+    /// Both lookup orders of an exchange table are Boltzmann-combined, as on
+    /// the CPU; this table's two orders differ, so a single lookup fails.
+    #[test]
+    fn exchange_pairs_combine_both_orders() {
+        let table = with_point_group(anisotropic_table(1e-9), crate::PointGroup::Exchange);
+        assert_pairs_match_cpu(&table, &random_pairs(2000, 5.0, 10.0, 13), 0.4);
+    }
+
+    /// Without exchange symmetry the pair is one lookup, A then B: with or
+    /// without metadata.
+    #[test]
+    fn asymmetric_pairs_are_one_lookup() {
+        let pairs = random_pairs(2000, 5.0, 10.0, 15);
+        let table = with_point_group(anisotropic_table(1e-9), crate::PointGroup::Asymmetric);
+        assert_pairs_match_cpu(&table, &pairs, 0.4);
+        assert_pairs_match_cpu(&anisotropic_table(1e-9), &pairs, 0.4);
+    }
+
+    /// Walls inside mesh slabs make one order repulsive while the other
+    /// isn't; that order must carry no weight, as on the CPU.
+    #[test]
+    fn exchange_pairs_with_one_order_walled() {
+        let mut table = anisotropic_table(1e-9);
+        for u in table.data.iter_mut().filter(|u| **u > 3.0) {
+            *u = f32::INFINITY;
+        }
+        let table = with_point_group(table, crate::PointGroup::Exchange);
+        assert_pairs_match_cpu(&table, &random_pairs(2000, 5.5, 10.0, 14), 0.4);
+    }
+
+    /// Half precision halves the energy store and costs only the f16 rounding.
+    /// This table's |u| < 8, where f16 steps are 2⁻⁸, so each stencil value
+    /// is off by at most 2⁻⁹ ≈ 2e-3, and so is any Boltzmann average of them.
+    #[test]
+    fn half_precision_matches_the_cpu_to_f16_rounding() {
+        let table = with_point_group(anisotropic_table(1e-9), crate::PointGroup::Exchange);
+        let full = GpuTable::new(&table).unwrap();
+        let half = GpuTable::new_with(&table, Precision::F16).unwrap();
+        assert_eq!(half.precision(), Precision::F16);
+        assert_eq!(half.energies().len(), full.energies().len().div_ceil(2));
+        let pairs = random_pairs(2000, 5.0, 10.0, 16);
+        assert_pairs_within(&table, Precision::F16, 2.2e-3, &pairs, 0.4);
+    }
+
+    /// f16 tops out at 65504: anything above is a wall, as in duello's grid
+    /// maps; anything below −65504 can't be stored and is an error.
+    #[test]
+    fn half_precision_range() {
+        let Some(gpu) = runner() else { return };
+        let (x, y) = (Vector3::x(), Vector3::y());
+        let mut high = anisotropic_table(1e-9);
+        high.data.fill(7e4); // mesh slabs, so the energy store holds it
+        let at = [query(7.0, 1.0, x, y, 0.4)];
+        let full = gpu.run(&GpuTable::new(&high).unwrap(), &at);
+        assert_eq!(full, [(7e4, false)]);
+        let half = gpu.run(&GpuTable::new_with(&high, Precision::F16).unwrap(), &at);
+        assert!(half[0].1, "7e4 should be repulsive in f16");
+        let mut deep = anisotropic_table(1e-9);
+        *deep.data.last_mut().unwrap() = -7e4;
+        assert!(GpuTable::new_with(&deep, Precision::F16).is_err());
     }
 
     /// NaN or −∞ means broken data; packing it as repulsive would hide that.
@@ -552,5 +880,82 @@ mod tests {
         let table = GpuTable::new(&cpu).unwrap();
         let results = gpu.run(&table, &[query(7.0, 0.0, a, b, 0.4)]);
         assert_eq!(results, [(0.0, false)]);
+    }
+
+    /// Adversarial: a corrupt table header (deserialized from disk) must be
+    /// rejected; NaN rmin walls every pair on the GPU while the CPU looks up.
+    #[test]
+    fn malformed_header_is_rejected() {
+        let mut nan_rmin = anisotropic_table(1e-9);
+        nan_rmin.rmin = f64::NAN;
+        assert!(GpuTable::new(&nan_rmin).is_err(), "NaN rmin packed");
+        let mut zero_dr = anisotropic_table(1e-9);
+        zero_dr.dr = 0.0;
+        assert!(GpuTable::new(&zero_dr).is_err(), "zero dr packed");
+    }
+
+    /// A growing tail (κ < 0) overflows f32 where the CPU's f64 stays finite,
+    /// and a huge power would loop for billions of steps on the GPU; neither
+    /// is physical, so both are invalid metadata for CPU and GPU alike.
+    #[test]
+    fn unphysical_tails_are_rejected() {
+        for term in [tail_term(1.0, -1.0, 1), tail_term(1.0, 0.1, 1000)] {
+            let table = with_tail(anisotropic_table(1e-9), vec![term]);
+            assert!(table.validate_metadata().is_err());
+            assert!(GpuTable::new(&table).is_err());
+        }
+    }
+
+    /// Exchange walls at extreme β, on a table with several
+    /// mesh levels (vertex positions now live in the word array).
+    #[test]
+    fn exchange_walls_at_extreme_beta_and_mixed_levels() {
+        let mut table = decaying_table(1.0);
+        let levels: std::collections::BTreeSet<u8> = table
+            .slab_res
+            .iter()
+            .filter_map(|s| match s {
+                SlabResolution::Mesh { level, .. } => Some(*level),
+                _ => None,
+            })
+            .collect();
+        for u in table.data.iter_mut().filter(|u| **u > 3.0) {
+            *u = f32::INFINITY;
+        }
+        let table = with_point_group(table, crate::PointGroup::Exchange);
+        let pairs = random_pairs(2000, 5.5, 10.0, 22);
+        for beta in [0.01, 5.0] {
+            assert_pairs_match_cpu(&table, &pairs, beta);
+            assert_pairs_within(&table, Precision::F16, 2.2e-3, &pairs, beta);
+        }
+        assert!(levels.len() > 1, "mesh levels {levels:?}");
+    }
+
+    /// Anisotropy decaying with R, so coarser mesh levels take over outward.
+    fn decaying_table(gradient_threshold: f64) -> Table6DAdaptive<f32> {
+        let omega_step = std::f64::consts::TAU / 8.0;
+        let mut builder =
+            AdaptiveBuilder::new(5.0, 10.0, 1.0, omega_step, 3, gradient_threshold, 0.4);
+        for ri in 0..builder.n_r() {
+            let r = 5.0 + ri as f64;
+            let amp = 4.0 * (-(r - 5.5)).exp();
+            let n_v = builder.current_n_vertices();
+            let verts = builder.vertex_directions(builder.current_level()).to_vec();
+            let data: Vec<f64> = (0..n_v * n_v)
+                .map(|k| {
+                    let (a, b) = (Vector3::from(verts[k / n_v]), Vector3::from(verts[k % n_v]));
+                    if r < 5.5 {
+                        1e4
+                    } else {
+                        amp * (2.0 * a.x - 1.5 * b.y + a.z * b.z) + 0.3 * r
+                    }
+                })
+                .collect();
+            for oi in 0..builder.n_omega() {
+                builder.set_slab(ri, oi, &data);
+            }
+            builder.finish_r_slice(ri);
+        }
+        builder.build()
     }
 }

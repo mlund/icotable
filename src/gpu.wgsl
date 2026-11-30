@@ -1,6 +1,6 @@
 // icotable GPU lookup. The including shader defines:
 //   fn icotable_word(i: u32) -> u32
-//   fn icotable_float(i: u32) -> f32
+//   fn icotable_energy_word(i: u32) -> u32
 // over the arrays of `GpuTable`. Mirrors Table6DAdaptive::lookup with β
 // (Boltzmann-weighted interpolation) in f32. See gpu.rs for the layout.
 
@@ -47,7 +47,7 @@ fn icotable_level(level: u32) -> IcotableLevel {
 
 fn icotable_vertex(lv: IcotableLevel, i: u32) -> vec3<f32> {
     let at = lv.positions + 3u * i;
-    return vec3<f32>(icotable_float(at), icotable_float(at + 1u), icotable_float(at + 2u));
+    return bitcast<vec3<f32>>(vec3<u32>(icotable_word(at), icotable_word(at + 1u), icotable_word(at + 2u)));
 }
 
 /// Cube face and in-face (u, w) of a direction, as flat.rs cube_project.
@@ -159,7 +159,8 @@ fn icotable_value(u: f32) -> IcotableValue {
 fn icotable_slab(r: f32, omega: f32) -> i32 {
     let rmin = icotable_header_f32(ICOTABLE_H_RMIN);
     let rmax = icotable_header_f32(ICOTABLE_H_RMAX);
-    if r < rmin || r > rmax { return -1; }
+    // Negated so NaN counts as outside.
+    if !(r >= rmin && r <= rmax) { return -1; }
     let n_r = icotable_word(ICOTABLE_H_N_R);
     let n_omega = icotable_word(ICOTABLE_H_N_OMEGA);
     let ri = min(u32((r - rmin) / icotable_header_f32(ICOTABLE_H_DR) + 0.5), n_r - 1u);
@@ -168,8 +169,17 @@ fn icotable_slab(r: f32, omega: f32) -> i32 {
     return i32(ri * n_omega + oi);
 }
 
+/// Energy i of the store: an f32 per word, or an f16 pair per word, low half
+/// first, where the f16 maximum is the wall.
+fn icotable_energy(i: u32) -> f32 {
+    if icotable_word(ICOTABLE_H_HALF) == 0u { return bitcast<f32>(icotable_energy_word(i)); }
+    let u = unpack2x16float(icotable_energy_word(i >> 1u))[i & 1u];
+    if u >= ICOTABLE_HALF_MAX { return ICOTABLE_REPULSIVE; }
+    return u;
+}
+
 fn icotable_mesh_value(base: u32, n_v: u32, a: u32, b: u32) -> f32 {
-    return icotable_float(base + a * n_v + b);
+    return icotable_energy(base + a * n_v + b);
 }
 
 /// Boltzmann-weighted interpolation over the 3×3 face-vertex values, shifted
@@ -276,4 +286,58 @@ fn icotable_inverse_orient(separation: vec3<f32>, q_a: vec4<f32>, q_b: vec4<f32>
     let q1 = icotable_qmul(q_rel, icotable_qconj(twist));
     let dir_b = normalize(icotable_rotate(icotable_qconj(q1), -z));
     return IcotablePose(r, omega, dir_a, dir_b);
+}
+
+// --- Pair energy (lookup.rs Lookup6D::pair_energy) ---
+
+/// Σ C·exp(−κr)/r^p over the tail records (the prefactor is folded into C).
+fn icotable_tail_energy(r: f32) -> f32 {
+    let start = icotable_word(ICOTABLE_H_TAIL);
+    let n = icotable_word(ICOTABLE_H_N_TAIL);
+    let inv_r = 1.0 / r;
+    var sum = 0.0;
+    for (var t = 0u; t < n; t++) {
+        let at = start + ICOTABLE_TAIL_LEN * t;
+        let c = bitcast<f32>(icotable_word(at));
+        let kappa = bitcast<f32>(icotable_word(at + 1u));
+        sum += c * exp(-kappa * r) * icotable_powi(inv_r, icotable_word(at + 2u));
+    }
+    return sum;
+}
+
+/// x^n by multiplication: exact like the CPU's powi, where WGSL's pow is
+/// exp2(n·log2 r) with implementation-defined error.
+fn icotable_powi(x: f32, n: u32) -> f32 {
+    var p = 1.0;
+    for (var k = 0u; k < n; k++) { p *= x; }
+    return p;
+}
+
+/// Energy of a rigid pair from B's lab-frame offset (b − a) and both lab
+/// orientations, as the CPU's pair_energy: repulsive below rmin, so bodies
+/// can't pass through each other, and the tail beyond rmax. The CPU panics on
+/// a NaN separation; here it is a wall. β must be positive, as on the CPU.
+fn icotable_pair_energy(separation: vec3<f32>, q_a: vec4<f32>, q_b: vec4<f32>, beta: f32) -> IcotableValue {
+    let r = length(separation);
+    // Negated so NaN lands on the wall instead of reading the contact bin.
+    if !(r >= icotable_header_f32(ICOTABLE_H_RMIN)) { return icotable_repulsive(); }
+    if r > icotable_header_f32(ICOTABLE_H_RMAX) { return icotable_value(icotable_tail_energy(r)); }
+    let forward = icotable_ordered(separation, q_a, q_b, beta);
+    if icotable_word(ICOTABLE_H_EXCHANGE) == 0u { return forward; }
+    return icotable_combine_orders(forward, icotable_ordered(-separation, q_b, q_a, beta), beta);
+}
+
+fn icotable_ordered(separation: vec3<f32>, q_a: vec4<f32>, q_b: vec4<f32>, beta: f32) -> IcotableValue {
+    let p = icotable_inverse_orient(separation, q_a, q_b);
+    return icotable_lookup(p.r, p.omega, p.dir_a, p.dir_b, beta);
+}
+
+/// The two lookup orders of an exchange table as equally likely stencils,
+/// as boltzmann.rs combine with weights ½, ½, shifted by the lower energy so
+/// deep wells don't overflow. A wall's 1e30 underflows its exponential, so it
+/// carries no weight, and two walls stay a wall.
+fn icotable_combine_orders(a: IcotableValue, b: IcotableValue, beta: f32) -> IcotableValue {
+    let low = min(a.energy, b.energy);
+    let sum = 0.5 * (1.0 + exp(-beta * abs(a.energy - b.energy)));
+    return icotable_value(low - log(sum) / beta);
 }
