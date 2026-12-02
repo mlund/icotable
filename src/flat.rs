@@ -392,7 +392,7 @@ impl FaceGrid {
     /// layout) and returns the level record: vertex count, grid size, then
     /// the word offsets of cell starts, cell vertex ids, adjacency starts and
     /// face vertex triples, and the float offset of the vertex positions.
-    pub(crate) fn pack(&self, words: &mut Vec<u32>) -> [u32; 7] {
+    pub(crate) fn pack(&self, words: &mut Vec<u32>) -> [u32; crate::subdivision::GPU_LEVEL_FIELDS] {
         let mut append = |values: &mut dyn Iterator<Item = u32>| {
             let offset = words.len() as u32;
             words.extend(values);

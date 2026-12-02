@@ -121,6 +121,61 @@ fn master_faces() -> (Vec<MasterFace>, [Vector3; 3]) {
     (faces, symmetry_planes)
 }
 
+/// Classifier geometry for gpu.wgsl, generated so the shader can't drift
+/// from the CPU. Constants rather than buffer data: no reads on the hot path.
+pub(crate) fn wgsl_constants() -> String {
+    let (faces, planes) = master_faces();
+    let v3 = |v: &Vector3| {
+        format!(
+            "vec3<f32>({:e}, {:e}, {:e})",
+            v.x as f32, v.y as f32, v.z as f32
+        )
+    };
+    let v4 = |a: f64, b: f64, c: f64, d: f64| {
+        format!(
+            "vec4<f32>({:e}, {:e}, {:e}, {:e})",
+            a as f32, b as f32, c as f32, d as f32
+        )
+    };
+    let array = |name: &str, ty: &str, items: Vec<String>| {
+        format!(
+            "const ICOTABLE_LATTICE_{name}: array<{ty}, {}> = array<{ty}, {}>({});\n",
+            items.len(),
+            items.len(),
+            items.join(", ")
+        )
+    };
+    let per_face = |f: &dyn Fn(&MasterFace) -> String| faces.iter().map(f).collect::<Vec<_>>();
+    let mapping = FACE_MAPPING
+        .iter()
+        .flatten()
+        .flatten()
+        .flatten()
+        .map(|&f| format!("{f}u"))
+        .collect();
+    [
+        array("SYMMETRY", "vec3<f32>", planes.iter().map(v3).collect()),
+        array("MAPPING", "u32", mapping),
+        array(
+            "PLANE",
+            "vec4<f32>",
+            per_face(&|f| v4(f.normal.x, f.normal.y, f.normal.z, f.plane_offset)),
+        ),
+        array("P1", "vec3<f32>", per_face(&|f| v3(&f.p1))),
+        array("V0", "vec3<f32>", per_face(&|f| v3(&f.v0))),
+        array("V1", "vec3<f32>", per_face(&|f| v3(&f.v1))),
+        array(
+            "GRAM",
+            "vec4<f32>",
+            per_face(&|f| v4(f.d00, f.d01, f.d11, f.inv_denom)),
+        ),
+        array("EDGE0", "vec3<f32>", per_face(&|f| v3(&f.edge_planes[0]))),
+        array("EDGE1", "vec3<f32>", per_face(&|f| v3(&f.edge_planes[1]))),
+        array("EDGE2", "vec3<f32>", per_face(&|f| v3(&f.edge_planes[2]))),
+    ]
+    .concat()
+}
+
 /// `master_face` candidate table: 3 symmetry-plane sign bits → 4 candidate face
 /// indices (then one side-plane test picks among them). Constant geometry, so
 /// it lives here rather than in every locator instance.
@@ -288,8 +343,10 @@ impl AnalyticLattice {
         // u+v+w = n exactly, so fu+fv+fw is an integer ≈1 (up sub-triangle) or
         // ≈2 (down); split at 1.5 to be robust to FP noise around the integer.
         // Up: corners (i+1,j,k),(i,j+1,k),(i,j,k+1). Down: (i,j+1,k+1),(i+1,j,k+1),(i+1,j+1,k).
+        // On a lattice vertex the sum is 0, not 1: the third up weight is
+        // 1 − fu − fv, not fw, so the weight lands on that vertex.
         let (corners, weights) = if fu + fv + fw < 1.5 {
-            ([(i + 1, j), (i, j + 1), (i, j)], [fu, fv, fw])
+            ([(i + 1, j), (i, j + 1), (i, j)], [fu, fv, 1.0 - fu - fv])
         } else {
             (
                 [(i, j + 1), (i + 1, j), (i + 1, j + 1)],
@@ -307,6 +364,16 @@ impl AnalyticLattice {
             [lookup(corners[0]), lookup(corners[1]), lookup(corners[2])],
             weights,
         )
+    }
+
+    /// Appends the vertex ids, the only per-level data; the classifier is in
+    /// [`wgsl_constants`]. Fields reuse the geodesic record's slots (gpu.wgsl
+    /// `IcotableLevel`): frequency as `grid`, ids offset as `faces`.
+    pub(crate) fn pack(&self, words: &mut Vec<u32>) -> [u32; super::GPU_LEVEL_FIELDS] {
+        let ids = words.len() as u32;
+        words.extend(self.face_ids.iter().flatten());
+        let n_vertices = super::Subdivision::Lattice.n_vertices(self.n - 1) as u32;
+        [n_vertices, self.n as u32, 0, 0, 0, ids, 0]
     }
 
     /// Nearest vertex id to `dir` (the locate corner with the largest weight).
@@ -418,6 +485,25 @@ mod tests {
                 let (_face, w) = loc.locate(&dir);
                 let min = w[0].min(w[1]).min(w[2]);
                 assert!(min >= -1e-6, "edge/corner dir {dir:?}: min weight {min}");
+            }
+        }
+    }
+
+    /// Invariant: locate weights sum to 1, even at a lattice vertex itself,
+    /// where all three fractions are 0 and the weight must fall on that vertex.
+    #[test]
+    fn locate_on_a_vertex_weights_that_vertex() {
+        for n in [1usize, 2, 5] {
+            let loc = AnalyticLattice::new(n);
+            for (id, v) in build_mesh(n).vertices.iter().enumerate() {
+                let (face, w) = loc.locate(&Vector3::from(*v));
+                let sum: f64 = w.iter().sum();
+                assert!((sum - 1.0).abs() < 1e-9, "n={n} vertex {id}: weights {w:?}");
+                let on_vertex: f64 = (0..3).filter(|&c| face[c] == id).map(|c| w[c]).sum();
+                assert!(
+                    (on_vertex - 1.0).abs() < 1e-9,
+                    "n={n} vertex {id}: {face:?} {w:?}"
+                );
             }
         }
     }

@@ -83,6 +83,13 @@ impl Subdivision {
     }
 }
 
+/// Words per GPU level record: the scheme tag, then the scheme's fields.
+pub(crate) const GPU_LEVEL_LEN: usize = 8;
+/// Fields a scheme's `pack` returns.
+pub(crate) const GPU_LEVEL_FIELDS: usize = GPU_LEVEL_LEN - 1;
+pub(crate) const GPU_SCHEME_GEODESIC: u32 = 0;
+pub(crate) const GPU_SCHEME_LATTICE: u32 = 1;
+
 /// A scheme's direction→cell locator. Rebuilt on load (never serialized); one
 /// `match` per query — the only place the scheme is dispatched at lookup time.
 #[derive(Clone, Debug)]
@@ -98,6 +105,20 @@ impl Locator {
             Self::Geodesic(grid) => grid.locate(dir),
             Self::Lattice(loc) => loc.locate(dir),
         }
+    }
+
+    /// Appends the locator's per-level data to the GPU buffers (see
+    /// [`crate::gpu`]) and returns its level record: scheme tag, vertex
+    /// count, then the scheme's fields.
+    pub(crate) fn pack(&self, words: &mut Vec<u32>) -> [u32; GPU_LEVEL_LEN] {
+        let (scheme, fields) = match self {
+            Self::Geodesic(grid) => (GPU_SCHEME_GEODESIC, grid.pack(words)),
+            Self::Lattice(loc) => (GPU_SCHEME_LATTICE, loc.pack(words)),
+        };
+        let mut record = [0; GPU_LEVEL_LEN];
+        record[0] = scheme;
+        record[1..].copy_from_slice(&fields);
+        record
     }
 
     /// Nearest vertex index to `dir` (no triangle search).

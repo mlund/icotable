@@ -18,7 +18,7 @@
 use crate::boltzmann::{combine, Interpolated};
 use crate::flat::{from_gz_bincode, load_bincode, save_bincode, to_gz_bincode, TableMetadata};
 use crate::ico::Face;
-use crate::subdivision::{Locator, MeshData, Subdivision};
+use crate::subdivision::{Locator, MeshData, Subdivision, GPU_LEVEL_LEN};
 use crate::Vector3;
 use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -111,13 +111,22 @@ impl MeshLevel {
         })
     }
 
-    /// The geodesic face grid, which the GPU port mirrors; `None` for the
-    /// lattice scheme.
-    pub(crate) fn face_grid(&self) -> Option<&crate::flat::FaceGrid> {
-        match self.grid() {
-            Locator::Geodesic(grid) => Some(grid),
-            Locator::Lattice(_) => None,
-        }
+    /// Appends this level's locator to the GPU buffers; see [`Locator::pack`].
+    ///
+    /// # Errors
+    /// If `n_div` doesn't give the mesh's vertex count. Checked before the
+    /// locator is built, which panics past the u16 id limit; and `check_slabs`
+    /// bounds slab data by the mesh, so a mismatch would read past it.
+    pub(crate) fn gpu_pack(&self, words: &mut Vec<u32>) -> anyhow::Result<[u32; GPU_LEVEL_LEN]> {
+        anyhow::ensure!(
+            self.subdivision.n_vertices(self.n_div) == self.n_vertices
+                && self.vertices.len() == self.n_vertices,
+            "mesh level {} ({:?}) disagrees with its {} vertices",
+            self.n_div,
+            self.subdivision,
+            self.n_vertices
+        );
+        Ok(self.grid().pack(words))
     }
 
     /// Find the containing face and barycentric coordinates for a direction.

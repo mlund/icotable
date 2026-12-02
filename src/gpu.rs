@@ -14,8 +14,10 @@
 //!
 //! Word layout: a header (`HEADER_LEN` words, see the `H_*` indices), one
 //! slab record of two words per (R, ω) slab, the tail records, then one
-//! level record of `LEVEL_LEN` words per mesh level, followed by the levels'
-//! grid arrays and vertex positions (f32 bits).
+//! level record of `LEVEL_LEN` words per mesh level (scheme tag first),
+//! followed by the levels' locator data: a geodesic level's grid arrays and
+//! vertex positions (f32 bits), or a lattice level's per-master-face vertex
+//! ids (its classifier geometry is WGSL constants).
 //! Energies hold the mesh slab energies, indexed by slab offsets as on the
 //! CPU: one f32 per word, or two f16 per word (low half first). They are u32
 //! because two f16 stored as one f32 can read back as a NaN or a flushed
@@ -27,8 +29,8 @@
 //! edge, and near-ties between nearest vertices.
 
 use crate::adaptive::{SlabResolution, Table6DAdaptive};
-use crate::PointGroup;
-use anyhow::{anyhow, ensure, Result};
+use crate::{subdivision, PointGroup};
+use anyhow::{ensure, Result};
 use half::f16;
 
 /// Energies at or above this are repulsive. WGSL may not represent infinity,
@@ -55,8 +57,8 @@ const HEADER_LEN: usize = 12;
 const TAIL_LEN: usize = 3;
 /// Highest tail power the GPU evaluates (one multiply each).
 const MAX_TAIL_POWER: u32 = 32;
-/// Fields as returned by `FaceGrid::pack`.
-const LEVEL_LEN: usize = 7;
+/// Words per level record, as returned by `Locator::pack`.
+const LEVEL_LEN: usize = subdivision::GPU_LEVEL_LEN;
 
 /// Slab kinds in the low bits of each slab record's first word; the mesh
 /// level sits above `LEVEL_SHIFT`.
@@ -91,6 +93,8 @@ pub fn wgsl() -> String {
         ("KIND_INTERPOLATE", KIND_INTERPOLATE),
         ("LEVEL_SHIFT", LEVEL_SHIFT),
         ("KIND_MASK", (1 << LEVEL_SHIFT) - 1),
+        ("SCHEME_GEODESIC", subdivision::GPU_SCHEME_GEODESIC),
+        ("SCHEME_LATTICE", subdivision::GPU_SCHEME_LATTICE),
     ];
     let mut prelude: String = constants
         .iter()
@@ -98,6 +102,7 @@ pub fn wgsl() -> String {
         .collect();
     prelude += &format!("const ICOTABLE_REPULSIVE: f32 = {REPULSIVE:e};\n");
     prelude += &format!("const ICOTABLE_HALF_MAX: f32 = {:e};\n", f16::MAX.to_f32());
+    prelude += &subdivision::lattice::wgsl_constants();
     prelude + include_str!("gpu.wgsl")
 }
 
@@ -155,8 +160,7 @@ impl GpuTable {
         Self::new_with(table, Precision::F32)
     }
 
-    /// Fails for an inconsistent grid or slab layout, for tables on the
-    /// lattice subdivision, whose locator has no GPU port yet, for tables
+    /// Fails for an inconsistent grid or slab layout, for tables
     /// holding NaN or −∞, which would otherwise pass as
     /// repulsive and hide broken data, at f16 for energies below −65504,
     /// which it can't represent, and for tail coefficients beyond f32.
@@ -186,10 +190,7 @@ impl GpuTable {
         let levels_start = words.len();
         words.resize(levels_start + LEVEL_LEN * table.levels.len(), 0);
         for (i, level) in table.levels.iter().enumerate() {
-            let grid = level
-                .face_grid()
-                .ok_or_else(|| anyhow!("GPU lookup supports only the geodesic subdivision"))?;
-            let record = grid.pack(&mut words);
+            let record = level.gpu_pack(&mut words)?;
             let at = levels_start + LEVEL_LEN * i;
             words[at..at + LEVEL_LEN].copy_from_slice(&record);
         }
@@ -287,6 +288,7 @@ fn sanitize(u: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::adaptive::AdaptiveBuilder;
+    use crate::Subdivision;
     use crate::Vector3;
     use wgpu::util::DeviceExt;
 
@@ -473,6 +475,13 @@ mod tests {
     /// Smooth anisotropic energy, repulsive in the innermost R bin; the
     /// gradient threshold decides between interpolated and nearest slabs.
     fn anisotropic_table(gradient_threshold: f64) -> Table6DAdaptive<f32> {
+        anisotropic_table_with(Subdivision::Geodesic, gradient_threshold)
+    }
+
+    fn anisotropic_table_with(
+        subdivision: Subdivision,
+        gradient_threshold: f64,
+    ) -> Table6DAdaptive<f32> {
         let u = |r: f64, a: &Vector3, b: &Vector3| {
             if r < 5.5 {
                 1e4
@@ -481,8 +490,16 @@ mod tests {
             }
         };
         let omega_step = std::f64::consts::TAU / 8.0;
-        let mut builder =
-            AdaptiveBuilder::new(5.0, 10.0, 1.0, omega_step, 2, gradient_threshold, 0.4);
+        let mut builder = AdaptiveBuilder::with_subdivision(
+            subdivision,
+            5.0,
+            10.0,
+            1.0,
+            omega_step,
+            2,
+            gradient_threshold,
+            0.4,
+        );
         for ri in 0..builder.n_r() {
             let r = 5.0 + ri as f64;
             let n_v = builder.current_n_vertices();
@@ -511,7 +528,6 @@ mod tests {
     /// GPU and CPU lookups agree on random poses, to f32 precision.
     fn assert_matches_cpu(table: &Table6DAdaptive<f32>) {
         use rand::{Rng, SeedableRng};
-        let Some(gpu) = runner() else { return };
         let mut rng = rand::rngs::StdRng::seed_from_u64(3);
         let mut dir = || Vector3::from_fn(|_, _| rng.gen_range(-1.0..1.0)).normalize();
         let mut cases = Vec::new();
@@ -519,6 +535,14 @@ mod tests {
             let r = 5.0 + 5.0 * (i as f64 / 2000.0);
             cases.push((r, 0.37 * i as f64, dir(), dir()));
         }
+        assert_cases_match_cpu(table, &cases);
+    }
+
+    fn assert_cases_match_cpu(
+        table: &Table6DAdaptive<f32>,
+        cases: &[(f64, f64, Vector3, Vector3)],
+    ) {
+        let Some(gpu) = runner() else { return };
         let queries: Vec<Query> = cases
             .iter()
             .map(|&(r, w, a, b)| query(r, w, a, b, 0.4))
@@ -555,6 +579,120 @@ mod tests {
             }
         )));
         assert_matches_cpu(&table);
+    }
+
+    #[test]
+    fn lattice_interpolated_slabs_match_the_cpu() {
+        let table = anisotropic_table_with(Subdivision::Lattice, 1e-9);
+        assert_matches_cpu(&table);
+    }
+
+    #[test]
+    fn lattice_nearest_vertex_slabs_match_the_cpu() {
+        let table = anisotropic_table_with(Subdivision::Lattice, 5.0);
+        assert!(has_kind(&table, |s| matches!(
+            s,
+            SlabResolution::Mesh {
+                interpolate: false,
+                ..
+            }
+        )));
+        assert_matches_cpu(&table);
+    }
+
+    /// Invariant: the GPU lattice locator stays in range and agrees with the
+    /// CPU where f32 classification is least sure: on lattice vertices,
+    /// master-face edges and corners, and sub-triangle boundaries, each also
+    /// nudged off by about an f32 ulp.
+    #[test]
+    fn lattice_boundaries_match_the_cpu() {
+        let table = anisotropic_table_with(Subdivision::Lattice, 1e-9);
+        let level = table.levels.last().unwrap();
+        let vertices: Vec<Vector3> = level.vertices.iter().map(|&v| Vector3::from(v)).collect();
+        let mut dirs = Vec::new();
+        for (i, v) in vertices.iter().enumerate() {
+            dirs.push(*v);
+            for &n in &level.neighbors[i] {
+                // Edge midpoints: sub-triangle and master-face edges.
+                dirs.push((v + vertices[n as usize]).normalize());
+            }
+        }
+        let nudges = [
+            Vector3::zeros(),
+            Vector3::new(1e-7, -1e-7, 1e-7),
+            Vector3::new(-1e-7, 1e-7, -1e-7),
+        ];
+        let cases: Vec<_> = dirs
+            .iter()
+            .flat_map(|d| nudges.iter().map(move |e| (d + e).normalize()))
+            .enumerate()
+            .map(|(i, d)| (7.0, 0.1, d, dirs[(i * 7) % dirs.len()]))
+            .collect();
+        assert!(cases.len() > 1000);
+        assert_cases_match_cpu(&table, &cases);
+    }
+
+    /// Invariant: near an icosahedron corner, where f32 noise can put a
+    /// direction outside two edges of the first candidate face at once, the
+    /// GPU still picks a face containing it.
+    #[test]
+    fn lattice_corner_clouds_match_the_cpu() {
+        use rand::{Rng, SeedableRng};
+        let table = anisotropic_table_with(Subdivision::Lattice, 1e-9);
+        // Level 0 of the lattice is the 12 icosahedron corners.
+        let corners: Vec<Vector3> = table.levels[0]
+            .vertices
+            .iter()
+            .map(|&v| Vector3::from(v))
+            .collect();
+        assert_eq!(corners.len(), 12);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(12);
+        let mut cases = Vec::new();
+        for c in &corners {
+            for _ in 0..300 {
+                let scale = 10f64.powf(rng.gen_range(-8.0..-5.0));
+                let e = Vector3::from_fn(|_, _| rng.gen_range(-1.0..1.0)) * scale;
+                let d = (c + e).normalize();
+                cases.push((7.0, 0.1, d, corners[cases.len() % 12]));
+            }
+        }
+        assert_cases_match_cpu(&table, &cases);
+    }
+
+    #[test]
+    fn lattice_half_precision_matches_the_cpu_to_f16_rounding() {
+        let table = with_point_group(
+            anisotropic_table_with(Subdivision::Lattice, 1e-9),
+            crate::PointGroup::Exchange,
+        );
+        let pairs = random_pairs(2000, 5.0, 10.0, 16);
+        assert_pairs_within(&table, Precision::F16, 2.2e-3, &pairs, 0.4);
+        assert_pairs_match_cpu(&table, &pairs, 0.4);
+    }
+
+    /// I8: a lattice level whose `n_div` disagrees with its mesh would make
+    /// the GPU stride and vertex ids exceed the level's slab data (check_slabs
+    /// bounds slabs by `n_vertices`), so packing must refuse it, as the
+    /// geodesic path is safe by construction (it packs from `vertices`).
+    #[test]
+    fn i8_lattice_level_inconsistent_with_mesh_is_rejected() {
+        let mut table = anisotropic_table_with(Subdivision::Lattice, 1e-9);
+        let mut level = crate::adaptive::MeshLevel::with_subdivision(Subdivision::Lattice, 0);
+        level.n_div = 1; // mesh, n_vertices and weights stay at 12 vertices
+        table.levels[0] = level;
+        assert!(
+            GpuTable::new(&table).is_err(),
+            "packed a lattice level whose ids reach 42 vertices over 12-vertex slabs"
+        );
+    }
+
+    /// A level whose frequency is past the u16 vertex-id limit is an error,
+    /// not a panic while building its locator.
+    #[test]
+    fn i8_lattice_level_past_the_id_limit_is_rejected() {
+        let mut table = anisotropic_table_with(Subdivision::Lattice, 1e-9);
+        table.levels[0].n_div = 80;
+        assert!(GpuTable::new(&table).is_err());
     }
 
     const ORIENT_MAIN: &str = "
