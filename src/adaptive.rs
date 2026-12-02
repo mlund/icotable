@@ -246,7 +246,10 @@ pub struct Table6DAdaptive<T: num_traits::Float> {
 
 impl<T: num_traits::Float + Serialize + serde::de::DeserializeOwned> Table6DAdaptive<T> {
     /// Save to a bincode file (gzip-compressed if path ends in `.gz`).
+    /// Refuses a table its own loader would reject, as with asymmetric
+    /// exchange slabs, rather than fail on reading it back.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.validate_metadata()?;
         save_bincode(self, path.as_ref())
     }
 
@@ -257,7 +260,9 @@ impl<T: num_traits::Float + Serialize + serde::de::DeserializeOwned> Table6DAdap
     }
 
     /// Gzipped bincode bytes, for callers without a filesystem (e.g. WASM).
+    /// Refuses what [`from_bytes`](Self::from_bytes) would, as [`Self::save`].
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.validate_metadata()?;
         to_gz_bincode(self)
     }
 
@@ -281,6 +286,38 @@ impl<T: num_traits::Float + Serialize + serde::de::DeserializeOwned> Table6DAdap
         self.check_slabs()?;
         self.validate_metadata()?;
         Ok(self)
+    }
+
+    /// A [`crate::PointGroup::ExchangeHalfTurn`] table is looked up once, in a
+    /// canonical body order, which is only right if every mesh slab is
+    /// symmetric: E(ω, a, b) = E(ω, b, a) exactly, as a generator that
+    /// mirrors one triangle writes it.
+    pub(crate) fn check_exchange_symmetry(&self) -> Result<()> {
+        let half_turn = self
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m.point_group.needs_symmetric_slabs());
+        if !half_turn {
+            return Ok(());
+        }
+        for (res, &offset) in self.slab_res.iter().zip(&self.slab_offsets) {
+            if let SlabResolution::Mesh { level, .. } = res {
+                let n = self
+                    .levels
+                    .get(*level as usize)
+                    .ok_or_else(|| anyhow!("slab refers to missing mesh level"))?
+                    .n_vertices;
+                let slab = self
+                    .data
+                    .get(offset as usize..offset as usize + n * n)
+                    .ok_or_else(|| anyhow!("slab data out of bounds"))?;
+                ensure!(
+                    crate::flat::slab_is_symmetric(slab, n),
+                    "exchange table has an asymmetric slab"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Lookups derive bin indices from these, so they must agree with the counts.
@@ -331,12 +368,14 @@ impl<T: num_traits::Float + Serialize + serde::de::DeserializeOwned> Table6DAdap
         Ok(())
     }
 
-    /// Validate that tail correction metadata is self-consistent.
+    /// Validate that the metadata is self-consistent and that the data meets
+    /// it: an [`crate::PointGroup::ExchangeHalfTurn`] table needs symmetric
+    /// slabs, which `pair_energy` trusts.
     pub fn validate_metadata(&self) -> Result<()> {
         if let Some(m) = &self.metadata {
             m.validate()?;
         }
-        Ok(())
+        self.check_exchange_symmetry()
     }
 }
 
@@ -1597,6 +1636,31 @@ mod tests {
         table.levels[1].vertices[5][0] += 6e-8;
         let restored = Table6DAdaptive::<f32>::from_bytes(&table.to_bytes().unwrap()).unwrap();
         assert_eq!(restored.lookup(6.0, 1.0, &dir, &dir), expected);
+    }
+
+    /// Invariant I6: a HalfTurn exchange table must have symmetric slabs,
+    /// E(ω, a, b) = E(ω, b, a), since one lookup in a canonical order relies
+    /// on it. A symmetric one loads; breaking one entry is refused.
+    #[test]
+    fn half_turn_table_needs_symmetric_slabs() {
+        let mut table = make_adaptive_table_with_fn(1, |a, b| a.x + b.x + a.dot(b));
+        table.metadata = Some(crate::TableMetadata {
+            point_group: crate::PointGroup::ExchangeHalfTurn,
+            ..Default::default()
+        });
+        assert!(Table6DAdaptive::<f32>::from_bytes(&table.to_bytes().unwrap()).is_ok());
+        let res = &table.slab_res;
+        let at = res
+            .iter()
+            .zip(&table.slab_offsets)
+            .find_map(|(r, &o)| matches!(r, SlabResolution::Mesh { .. }).then_some(o))
+            .unwrap() as usize;
+        table.data[at + 1] += 1.0; // (a=0, b=1) but not (1, 0)
+        assert!(table.validate_metadata().is_err());
+        assert!(table.to_bytes().is_err(), "writing must refuse it too");
+        // Bytes from a writer that doesn't check are refused on reading.
+        let bytes = crate::flat::to_gz_bincode(&table).unwrap();
+        assert!(Table6DAdaptive::<f32>::from_bytes(&bytes).is_err());
     }
 
     /// The gzip CRC is the only check on the data values themselves.

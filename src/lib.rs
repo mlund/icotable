@@ -47,7 +47,7 @@ pub use flat::{PointGroup, Table3DFlat, Table6DFlat, TableMetadata, TailCorrecti
 pub use half::f16;
 pub use ico::{Face, IcoTable2D, IcoTable4D, Table6D};
 pub use mesh::AngularMesh;
-pub use orient::{inverse_orient, orient};
+pub use orient::{inverse_orient, orient, Twist};
 pub use spherical::SphericalCoord;
 pub use subdivision::geodesic::make_icosphere_vertices;
 pub use subdivision::Subdivision;
