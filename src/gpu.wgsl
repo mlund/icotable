@@ -389,6 +389,50 @@ fn icotable_inverse_orient(separation: vec3<f32>, q_a: vec4<f32>, q_b: vec4<f32>
     return IcotablePose(r, omega, dir_a, dir_b);
 }
 
+/// The body frame F(d), as orient.rs frame: +z to the frame axis p, then p
+/// to d along the shortest arc, cancellation-free up to the pole −p.
+fn icotable_frame(d: vec3<f32>) -> vec4<f32> {
+    let p = ICOTABLE_FRAME_AXIS;
+    let c = dot(p, d);
+    var axis = cross(p, d);
+    axis = axis - p * dot(p, axis);
+    var w = 1.0 + c;
+    if c < 0.0 { w = dot(axis, axis) / (1.0 - c); }
+    var arc = vec4<f32>(ICOTABLE_FRAME_POLE_AXIS, 0.0);
+    if w != 0.0 { arc = normalize(vec4<f32>(axis, w)); }
+    return icotable_qmul(arc, ICOTABLE_FRAME_TO_AXIS);
+}
+
+/// Table coordinates in the HalfTurn convention (orient.rs Twist::HalfTurn).
+fn icotable_inverse_orient_half_turn(separation: vec3<f32>, q_a: vec4<f32>, q_b: vec4<f32>) -> IcotablePose {
+    return icotable_half_turn_coords(
+        length(separation),
+        icotable_rotate(icotable_qconj(q_a), separation),
+        icotable_rotate(icotable_qconj(q_b), -separation),
+        q_a,
+        q_b,
+    );
+}
+
+/// As orient.rs half_turn_coords: from the bodies' unnormalized directions
+/// to each other.
+fn icotable_half_turn_coords(r: f32, d_a: vec3<f32>, d_b: vec3<f32>, q_a: vec4<f32>, q_b: vec4<f32>) -> IcotablePose {
+    let z = vec3<f32>(0.0, 0.0, 1.0);
+    if r < 1e-12 { return IcotablePose(0.0, 0.0, z, z); }
+    let dir_a = d_a / r;
+    let dir_b = d_b / r;
+    // Two independent products, then one: a shorter dependent chain.
+    let s = icotable_qmul(
+        icotable_qmul(icotable_qconj(icotable_frame(dir_a)), icotable_qconj(q_a)),
+        icotable_qmul(q_b, icotable_frame(dir_b)),
+    );
+    // S x̂ = (cos ω, sin ω, 0).
+    let x = icotable_rotate(s, vec3<f32>(1.0, 0.0, 0.0));
+    var omega = atan2(x.y, x.x);
+    omega = omega - ICOTABLE_TAU * floor(omega / ICOTABLE_TAU);
+    return IcotablePose(r, omega, dir_a, dir_b);
+}
+
 // --- Pair energy (lookup.rs Lookup6D::pair_energy) ---
 
 /// No component is NaN or ±∞: its exponent bits aren't all ones.
@@ -415,7 +459,6 @@ fn icotable_tail_energy(r: f32) -> f32 {
     return sum;
 }
 
-
 /// Energy of a rigid pair from B's lab-frame offset (b − a) and both lab
 /// orientations, as the CPU's pair_energy: repulsive below rmin, so bodies
 /// can't pass through each other, and the tail beyond rmax. The CPU panics on
@@ -427,9 +470,38 @@ fn icotable_pair_energy(separation: vec3<f32>, q_a: vec4<f32>, q_b: vec4<f32>, b
     let r = length(separation);
     if r < icotable_header_f32(ICOTABLE_H_RMIN) { return icotable_repulsive(); }
     if r > icotable_header_f32(ICOTABLE_H_RMAX) { return icotable_value(icotable_tail_energy(r)); }
+    let exchange = icotable_word(ICOTABLE_H_EXCHANGE);
+    if exchange == ICOTABLE_EXCHANGE_HALF_TURN {
+        // As orient.rs canonical_half_turn, but the directions are computed
+        // again from selected arguments rather than selected: shader compilers
+        // may fold the negation in −sep differently at each use, and a swapped
+        // query must run the very same instructions on the very same bits.
+        // One call, not one per branch, for the same reason.
+        let swap = icotable_swap_first(
+            icotable_rotate(icotable_qconj(q_a), separation), q_a,
+            icotable_rotate(icotable_qconj(q_b), -separation), q_b,
+        );
+        let p = icotable_inverse_orient_half_turn(
+            select(separation, -separation, swap), select(q_a, q_b, swap), select(q_b, q_a, swap),
+        );
+        return icotable_lookup(p.r, p.omega, p.dir_a, p.dir_b, beta);
+    }
     let forward = icotable_ordered(separation, q_a, q_b, beta);
-    if icotable_word(ICOTABLE_H_EXCHANGE) == 0u { return forward; }
+    if exchange == ICOTABLE_EXCHANGE_NONE { return forward; }
     return icotable_combine_orders(forward, icotable_ordered(-separation, q_b, q_a, beta), beta);
+}
+
+/// Whether B goes first: its body-frame direction to A, then its quaternion
+/// (i, j, k, w), is lexicographically smaller than A's. Unrolled: some
+/// backends reject a runtime index into a value array.
+fn icotable_swap_first(da: vec3<f32>, q_a: vec4<f32>, db: vec3<f32>, q_b: vec4<f32>) -> bool {
+    if da.x != db.x { return da.x > db.x; }
+    if da.y != db.y { return da.y > db.y; }
+    if da.z != db.z { return da.z > db.z; }
+    if q_a.x != q_b.x { return q_a.x > q_b.x; }
+    if q_a.y != q_b.y { return q_a.y > q_b.y; }
+    if q_a.z != q_b.z { return q_a.z > q_b.z; }
+    return q_a.w > q_b.w;
 }
 
 fn icotable_ordered(separation: vec3<f32>, q_a: vec4<f32>, q_b: vec4<f32>, beta: f32) -> IcotableValue {

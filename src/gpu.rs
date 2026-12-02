@@ -49,8 +49,14 @@ const H_LEVELS: usize = 7;
 /// (times the electric prefactor) and κ as f32 bits, then the power.
 const H_TAIL: usize = 8;
 const H_N_TAIL: usize = 9;
-/// 1 for an exchange-symmetric table, whose two lookup orders are combined.
+/// How an exchange-symmetric table is looked up: one of the `EXCHANGE_*`.
 const H_EXCHANGE: usize = 10;
+/// One lookup, as the table's order.
+const EXCHANGE_NONE: u32 = 0;
+/// Legacy twist: both lookup orders, Boltzmann-combined.
+const EXCHANGE_TWO_ORDERS: u32 = 1;
+/// HalfTurn twist: one lookup in a canonical body order.
+const EXCHANGE_HALF_TURN: u32 = 2;
 /// 1 when energies are packed as f16 pairs.
 const H_HALF: usize = 11;
 const HEADER_LEN: usize = 12;
@@ -93,6 +99,9 @@ pub fn wgsl() -> String {
         ("KIND_INTERPOLATE", KIND_INTERPOLATE),
         ("LEVEL_SHIFT", LEVEL_SHIFT),
         ("KIND_MASK", (1 << LEVEL_SHIFT) - 1),
+        ("EXCHANGE_NONE", EXCHANGE_NONE),
+        ("EXCHANGE_TWO_ORDERS", EXCHANGE_TWO_ORDERS),
+        ("EXCHANGE_HALF_TURN", EXCHANGE_HALF_TURN),
         ("SCHEME_GEODESIC", subdivision::GPU_SCHEME_GEODESIC),
         ("SCHEME_LATTICE", subdivision::GPU_SCHEME_LATTICE),
     ];
@@ -103,6 +112,7 @@ pub fn wgsl() -> String {
     prelude += &format!("const ICOTABLE_REPULSIVE: f32 = {REPULSIVE:e};\n");
     prelude += &format!("const ICOTABLE_HALF_MAX: f32 = {:e};\n", f16::MAX.to_f32());
     prelude += &subdivision::lattice::wgsl_constants();
+    prelude += &crate::orient::frame_wgsl_constants();
     prelude + include_str!("gpu.wgsl")
 }
 
@@ -168,6 +178,7 @@ impl GpuTable {
         // As on load: the shader trusts the grid and slab offsets blindly.
         table.check_grid()?;
         table.check_slabs()?;
+        table.check_exchange_symmetry()?;
         let scalars = table.slab_res.iter().filter_map(|res| match res {
             SlabResolution::Scalar(u) => Some(*u),
             _ => None,
@@ -237,7 +248,11 @@ fn write_metadata(words: &mut Vec<u32>, table: &Table6DAdaptive<f32>) -> Result<
     };
     // Terms without a prefactor are invalid on the CPU too.
     meta.validate()?;
-    words[H_EXCHANGE] = u32::from(meta.point_group == PointGroup::Exchange);
+    words[H_EXCHANGE] = match meta.point_group {
+        PointGroup::Asymmetric => EXCHANGE_NONE,
+        PointGroup::Exchange => EXCHANGE_TWO_ORDERS,
+        PointGroup::ExchangeHalfTurn => EXCHANGE_HALF_TURN,
+    };
     let prefactor = meta.electric_prefactor.unwrap_or(0.0);
     words[H_TAIL] = words.len() as u32;
     words[H_N_TAIL] = meta.tail_terms.len() as u32;
@@ -482,13 +497,26 @@ mod tests {
         subdivision: Subdivision,
         gradient_threshold: f64,
     ) -> Table6DAdaptive<f32> {
-        let u = |r: f64, a: &Vector3, b: &Vector3| {
-            if r < 5.5 {
-                1e4
-            } else {
-                2.0 * a.x - 1.5 * b.y + a.z * b.z + 0.3 * r
-            }
-        };
+        table_with(subdivision, gradient_threshold, |r, _, a, b| {
+            2.0 * a.x - 1.5 * b.y + a.z * b.z + 0.3 * r
+        })
+    }
+
+    /// Exchange-symmetric and ω-dependent, as a HalfTurn homodimer table.
+    fn half_turn_table(subdivision: Subdivision) -> Table6DAdaptive<f32> {
+        let table = table_with(subdivision, 1e-9, |r, omega, a, b| {
+            a.x + b.x + 2.0 * a.z * b.z + 0.8 * omega.cos() + 0.3 * r
+        });
+        with_point_group(table, crate::PointGroup::ExchangeHalfTurn)
+    }
+
+    /// Energy `u(r, ω, a, b)`, repulsive in the innermost R bin; the gradient
+    /// threshold decides between interpolated and nearest slabs.
+    fn table_with(
+        subdivision: Subdivision,
+        gradient_threshold: f64,
+        u: impl Fn(f64, f64, &Vector3, &Vector3) -> f64,
+    ) -> Table6DAdaptive<f32> {
         let omega_step = std::f64::consts::TAU / 8.0;
         let mut builder = AdaptiveBuilder::with_subdivision(
             subdivision,
@@ -504,16 +532,18 @@ mod tests {
             let r = 5.0 + ri as f64;
             let n_v = builder.current_n_vertices();
             let verts = builder.vertex_directions(builder.current_level()).to_vec();
-            let data: Vec<f64> = (0..n_v * n_v)
-                .map(|k| {
-                    u(
-                        r,
-                        &Vector3::from(verts[k / n_v]),
-                        &Vector3::from(verts[k % n_v]),
-                    )
-                })
-                .collect();
             for oi in 0..builder.n_omega() {
+                let omega = builder.omega_value(oi);
+                let data: Vec<f64> = (0..n_v * n_v)
+                    .map(|k| {
+                        let (a, b) = (Vector3::from(verts[k / n_v]), Vector3::from(verts[k % n_v]));
+                        if r < 5.5 {
+                            1e4
+                        } else {
+                            u(r, omega, &a, &b)
+                        }
+                    })
+                    .collect();
                 builder.set_slab(ri, oi, &data);
             }
             builder.finish_r_slice(ri);
@@ -944,6 +974,102 @@ mod tests {
         }
         let table = with_point_group(table, crate::PointGroup::Exchange);
         assert_pairs_match_cpu(&table, &random_pairs(2000, 5.5, 10.0, 14), 0.4);
+    }
+
+    /// Invariant I6 on the GPU: a HalfTurn table is one lookup that matches
+    /// the CPU, on both subdivisions.
+    #[test]
+    fn half_turn_pairs_match_the_cpu() {
+        for s in [Subdivision::Geodesic, Subdivision::Lattice] {
+            let table = half_turn_table(s);
+            assert_pairs_match_cpu(&table, &random_pairs(2000, 5.0, 10.0, 21), 0.4);
+        }
+    }
+
+    /// The GPU's f32 frame agrees with the CPU's around the HalfTurn pole −p
+    /// and ±z: deterministic rings of A directions down to 1e-3 rad, where
+    /// f32 rounding turns the frame by about 1e-4 rad. ω sits mid-bin, since
+    /// the ω lookup is nearest-bin.
+    #[test]
+    fn half_turn_pole_rings_match_the_cpu() {
+        use crate::Twist;
+        let table = half_turn_table(Subdivision::Lattice);
+        let p = -Vector3::from(crate::orient::FRAME_AXIS);
+        let mut pairs = Vec::new();
+        for centre in [p, Vector3::z(), -Vector3::z()] {
+            for theta in [1e-3f64, 0.05, 0.2] {
+                for (k, a) in crate::orient::ring_dirs(centre, theta, 48).into_iter().enumerate() {
+                    let b = Vector3::new(0.6, -0.3, 0.74).normalize();
+                    let omega = std::f64::consts::FRAC_PI_4 * (k % 8) as f64 + 0.1;
+                    let (q_a, q_b, sep) = Twist::HalfTurn.orient(7.0, omega, &a, &b);
+                    pairs.push((sep, q_a, q_b));
+                    pairs.push((-sep, q_b, q_a));
+                }
+            }
+        }
+        assert_pairs_match_cpu(&table, &pairs, 0.4);
+    }
+
+    /// Invariant I3 on the GPU: swapping the bodies gives the identical f32
+    /// energy, as the canonical order runs the same arithmetic.
+    #[test]
+    fn half_turn_pairs_are_swap_exact() {
+        let Some(gpu) = runner_with(PAIR_MAIN) else {
+            return;
+        };
+        let table = GpuTable::new(&half_turn_table(Subdivision::Lattice)).unwrap();
+        let pairs = random_pairs(2000, 5.0, 10.0, 22);
+        let swapped: Vec<Pair> = pairs.iter().map(|(s, a, b)| (-s, *b, *a)).collect();
+        assert_eq!(
+            gpu_pair_energies(&gpu, &table, &pairs, 0.4),
+            gpu_pair_energies(&gpu, &table, &swapped, 0.4)
+        );
+    }
+
+    /// Approaching −p with the bodies' orientations fixed, so ω varies
+    /// freely with the azimuth: the GPU picks the same bins as the CPU.
+    #[test]
+    fn half_turn_fixed_pose_approach_matches_the_cpu() {
+        use crate::UnitQuaternion;
+        let table = half_turn_table(Subdivision::Lattice);
+        let p = -Vector3::from(crate::orient::FRAME_AXIS);
+        let poses = [
+            (UnitQuaternion::from_euler_angles(0.3, -1.1, 2.0), UnitQuaternion::from_euler_angles(-0.7, 0.4, 1.3)),
+            (UnitQuaternion::from_euler_angles(2.2, 0.9, -0.4), UnitQuaternion::from_euler_angles(0.1, -2.5, 0.8)),
+            (UnitQuaternion::identity(), UnitQuaternion::from_euler_angles(1.7, 0.2, -2.9)),
+        ];
+        let mut pairs = Vec::new();
+        for (q_a, q_b) in poses {
+            for theta in [1e-2, 0.05, 0.2] {
+                for a in crate::orient::ring_dirs(p, theta, 48) {
+                    let sep = q_a.transform_vector(&a) * 7.0;
+                    pairs.push((sep, q_a, q_b));
+                    pairs.push((-sep, q_b, q_a));
+                }
+            }
+        }
+        assert_pairs_match_cpu(&table, &pairs, 0.4);
+    }
+
+    /// Agreement holds to 1e-5 rad from −p even with ω near a bin edge.
+    /// Closer, the f32 frame's error (about 6e-8/θ rad) can tip ω into the
+    /// neighbouring nearest bin on the GPU only: a 1e-12 sr cap, accepted.
+    #[test]
+    fn half_turn_matches_the_cpu_to_1e5_rad_of_the_pole() {
+        use crate::Twist;
+        let table = half_turn_table(Subdivision::Lattice);
+        let p = -Vector3::from(crate::orient::FRAME_AXIS);
+        let step = std::f64::consts::FRAC_PI_4;
+        let mut pairs = Vec::new();
+        for theta in [1e-5f64, 3e-5] {
+            for (k, a) in crate::orient::ring_dirs(p, theta, 48).into_iter().enumerate() {
+                let b = Vector3::new(0.6, -0.3, 0.74).normalize();
+                let omega = step * ((k % 8) as f64 + 0.5) + if k % 2 == 0 { 0.02 } else { -0.02 };
+                let (q_a, q_b, sep) = Twist::HalfTurn.orient(7.0, omega, &a, &b);
+                pairs.push((sep, q_a, q_b));
+            }
+        }
+        assert_pairs_match_cpu(&table, &pairs, 0.4);
     }
 
     /// Half precision halves the energy store and costs only the f16 rounding.

@@ -8,9 +8,10 @@
 
 use crate::boltzmann::{combine, Interpolated};
 use crate::ico::{Face, IcoTable2D, Table6D};
+use crate::orient::Twist;
 use crate::table::PaddedTable;
 use crate::Vector3;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use get_size::GetSize;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -481,7 +482,7 @@ pub struct TailCorrectionTerm {
 }
 
 /// Point group symmetry of the molecule pair used to generate a table.
-#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PointGroup {
     /// No exploitable symmetry (hetero-dimer or unknown).
     #[default]
@@ -490,6 +491,36 @@ pub enum PointGroup {
     /// lookup orders still differ; [`crate::lookup::Lookup6D::pair_energy`]
     /// combines them.
     Exchange,
+    /// Homo-dimer in [`Twist::HalfTurn`] coordinates, where exchange only
+    /// swaps the directions, with symmetric slabs. One lookup suffices.
+    /// Appended so that existing bincode tables keep their variant indices.
+    ///
+    /// `pair_energy` trusts the slabs to be symmetric. Loading, saving and
+    /// GPU packing check it; a table built in memory should call
+    /// `validate_metadata` once before use.
+    ExchangeHalfTurn,
+}
+
+impl PointGroup {
+    /// A homo-dimer table, in either twist convention. Test this rather than
+    /// `== Exchange`, which misses [`Self::ExchangeHalfTurn`].
+    pub fn is_exchange(&self) -> bool {
+        matches!(self, Self::Exchange | Self::ExchangeHalfTurn)
+    }
+
+    /// Whether lookups assume symmetric slabs, E(ω, a, b) = E(ω, b, a), so
+    /// loading and saving must check them.
+    pub(crate) fn needs_symmetric_slabs(&self) -> bool {
+        self.is_exchange() && self.twist() == Twist::HalfTurn
+    }
+
+    /// The twist convention the table's coordinates were generated in.
+    pub fn twist(&self) -> Twist {
+        match self {
+            Self::Asymmetric | Self::Exchange => Twist::Legacy,
+            Self::ExchangeHalfTurn => Twist::HalfTurn,
+        }
+    }
 }
 
 /// Optional metadata attached to a 6D table for tail corrections beyond the table cutoff.
@@ -579,6 +610,23 @@ pub struct Table6DFlat<T: num_traits::Float> {
     locator: OnceLock<FaceGrid>,
 }
 
+/// Leads every HalfTurn flat file. Readers before HalfTurn fail on its
+/// variant, then try the metadata-free layout, which ignores trailing bytes
+/// and would return the energies with the twist convention dropped. Read as
+/// either layout, these words put u64::MAX where the vertex count goes, so
+/// both decodes run out of file and fail. Other tables are written unmarked,
+/// as older readers expect.
+const HALF_TURN_MARK: [u64; 8] = [
+    u64::from_le_bytes(*b"icotable"),
+    u64::from_le_bytes(*b"halfturn"),
+    1, // mark version
+    0,
+    0,
+    0,
+    0,
+    u64::MAX,
+];
+
 /// Legacy layout without metadata — bincode is not self-describing, so adding
 /// `metadata` changed the wire format and old files need a separate struct.
 #[derive(Serialize, Deserialize)]
@@ -616,29 +664,100 @@ impl<T: num_traits::Float> From<Table6DFlatLegacy<T>> for Table6DFlat<T> {
 
 impl<T: num_traits::Float + Serialize + DeserializeOwned> Table6DFlat<T> {
     /// Save to a bincode file (gzip-compressed if path ends in `.gz`).
+    /// Refuses a table its own `load` would reject.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        save_bincode(self, path.as_ref())
+        self.validate_metadata()?;
+        if self.needs_symmetric_slabs() {
+            save_bincode(&(HALF_TURN_MARK, self), path.as_ref())
+        } else {
+            save_bincode(self, path.as_ref())
+        }
     }
 
     /// Load from a bincode file, falling back to legacy format without metadata.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        match load_bincode::<Self>(path) {
-            Ok(table) => Ok(table),
-            Err(primary_err) => {
-                log::debug!("New format failed ({}), trying legacy format", primary_err);
-                Ok(load_bincode::<Table6DFlatLegacy<T>>(path)?.into())
+        let table = match load_bincode::<([u64; 8], Self)>(path) {
+            Ok((mark, table)) if mark == HALF_TURN_MARK => {
+                ensure!(table.needs_symmetric_slabs(), "marked file without a HalfTurn table");
+                table
             }
-        }
+            _ => {
+                let table = match load_bincode::<Self>(path) {
+                    Ok(table) => table,
+                    Err(primary_err) => {
+                        log::debug!("New format failed ({}), trying legacy format", primary_err);
+                        load_bincode::<Table6DFlatLegacy<T>>(path)?.into()
+                    }
+                };
+                // Only marked files are HalfTurn: see HALF_TURN_MARK.
+                ensure!(!table.needs_symmetric_slabs(), "HalfTurn table without its file mark");
+                table
+            }
+        };
+        table.validate_metadata()?;
+        Ok(table)
     }
 
-    /// Validate that tail correction metadata is self-consistent.
+    /// Validate that the metadata is self-consistent and that the data meets
+    /// it: an [`PointGroup::ExchangeHalfTurn`] table needs symmetric slabs,
+    /// which `pair_energy` trusts.
     pub fn validate_metadata(&self) -> Result<()> {
         if let Some(m) = &self.metadata {
             m.validate()?;
         }
+        self.check_data_length()?;
+        self.check_exchange_symmetry()
+    }
+
+    fn needs_symmetric_slabs(&self) -> bool {
+        self.metadata
+            .as_ref()
+            .is_some_and(|m| m.point_group.needs_symmetric_slabs())
+    }
+
+    /// Lookup indexes n_r × n_omega slabs of n_vertices² values, and takes
+    /// the dihedral bin `% n_omega`, so no dimension may be empty.
+    fn check_data_length(&self) -> Result<()> {
+        ensure!(
+            self.n_r > 0 && self.n_omega > 0 && self.n_vertices > 0,
+            "empty table grid: n_r {}, n_omega {}, n_vertices {}",
+            self.n_r,
+            self.n_omega,
+            self.n_vertices
+        );
+        let expected = self
+            .n_vertices
+            .checked_mul(self.n_vertices)
+            .and_then(|slab| slab.checked_mul(self.n_omega))
+            .and_then(|r| r.checked_mul(self.n_r));
+        ensure!(
+            expected == Some(self.data.len()),
+            "table holds {} values, its grid needs {:?}",
+            self.data.len(),
+            expected
+        );
         Ok(())
     }
+
+    fn check_exchange_symmetry(&self) -> Result<()> {
+        if !self.needs_symmetric_slabs() {
+            return Ok(());
+        }
+        let n = self.n_vertices;
+        anyhow::ensure!(
+            self.data.chunks(n * n).all(|slab| slab_is_symmetric(slab, n)),
+            "exchange table has an asymmetric slab"
+        );
+        Ok(())
+    }
+}
+
+/// Whether an n×n slab has E(a, b) = E(b, a) for every pair, comparing as
+/// values (NaN as NaN), so either lookup order reads the same.
+pub(crate) fn slab_is_symmetric<T: num_traits::Float>(slab: &[T], n: usize) -> bool {
+    let same = |x: T, y: T| x == y || (x.is_nan() && y.is_nan());
+    (0..n).all(|i| (i + 1..n).all(|j| same(slab[i * n + j], slab[j * n + i])))
 }
 
 /// Build a flat 6D table with element type `T`, converting each f64 value via `convert`.
@@ -1778,6 +1897,149 @@ mod tests {
                 "Grid vertex too far: grid_dist={grid_dist}, true_dist={true_dist}, dir={dir:?}"
             );
         }
+    }
+
+    /// Saving refuses an asymmetric HalfTurn table, as adaptive tables do,
+    /// rather than write a file `load` rejects.
+    #[test]
+    fn flat_save_refuses_asymmetric_half_turn() {
+        let n = 3;
+        let mut table = Table6DFlat::<f32> {
+            rmin: 5.0,
+            rmax: 6.0,
+            dr: 1.0,
+            n_r: 1,
+            omega_step: std::f64::consts::PI,
+            n_omega: 2,
+            n_vertices: n,
+            vertices: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            neighbors: vec![vec![1, 2], vec![0, 2], vec![0, 1]],
+            data: vec![1.0; 2 * n * n],
+            metadata: Some(TableMetadata {
+                point_group: PointGroup::ExchangeHalfTurn,
+                ..Default::default()
+            }),
+            locator: OnceLock::new(),
+        };
+        table.data[1] = 2.0;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // I5: saving must refuse, as the adaptive table's save does.
+        assert!(table.save(file.path()).is_err(), "Table6DFlat::save wrote an asymmetric HalfTurn table");
+    }
+
+    #[test]
+    fn flat_half_turn_table_needs_symmetric_slabs() {
+        let n = 3;
+        let mut table = Table6DFlat::<f32> {
+            rmin: 5.0,
+            rmax: 6.0,
+            dr: 1.0,
+            n_r: 1,
+            omega_step: std::f64::consts::PI,
+            n_omega: 2,
+            n_vertices: n,
+            vertices: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            neighbors: vec![vec![1, 2], vec![0, 2], vec![0, 1]],
+            data: vec![1.0; 2 * n * n],
+            metadata: Some(TableMetadata {
+                point_group: PointGroup::ExchangeHalfTurn,
+                ..Default::default()
+            }),
+            locator: OnceLock::new(),
+        };
+        assert!(table.validate_metadata().is_ok());
+        table.data[n * n + 1] = 2.0; // second slab, (a=0, b=1) only
+        assert!(table.validate_metadata().is_err());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        save_bincode(&table, file.path()).unwrap();
+        assert!(Table6DFlat::<f32>::load(file.path()).is_err());
+    }
+
+    fn small_flat(point_group: PointGroup) -> Table6DFlat<f32> {
+        let n = 3;
+        Table6DFlat {
+            rmin: 5.0,
+            rmax: 6.0,
+            dr: 1.0,
+            n_r: 1,
+            omega_step: std::f64::consts::PI,
+            n_omega: 2,
+            n_vertices: n,
+            vertices: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            neighbors: vec![vec![1, 2], vec![0, 2], vec![0, 1]],
+            // Symmetric in (a, b), and different per slab.
+            data: (0..2 * n * n).map(|k| ((k / n % n) * (k % n) + k / (n * n)) as f32).collect(),
+            metadata: Some(TableMetadata {
+                point_group,
+                ..Default::default()
+            }),
+            locator: OnceLock::new(),
+        }
+    }
+
+    /// Older readers fail on HalfTurn's variant and fall back to the
+    /// metadata-free layout, which tolerates trailing bytes: they would read
+    /// the energies and drop the tag. HalfTurn files must fail both decoders,
+    /// and still load here.
+    #[test]
+    fn flat_half_turn_file_is_unreadable_to_older_readers() {
+        let table = small_flat(PointGroup::ExchangeHalfTurn);
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["t.bin", "t.bin.gz"] {
+            let path = dir.path().join(name);
+            table.save(&path).unwrap();
+            assert!(load_bincode::<Table6DFlatLegacy<f32>>(&path).is_err(), "{name}: legacy decode");
+            assert!(load_bincode::<Table6DFlat<f32>>(&path).is_err(), "{name}: unmarked decode");
+            let loaded = Table6DFlat::<f32>::load(&path).unwrap();
+            assert_eq!(loaded.data, table.data);
+            assert_eq!(loaded.metadata.unwrap().point_group, PointGroup::ExchangeHalfTurn);
+        }
+        // Other tables keep the layout older readers know.
+        let path = dir.path().join("x.bin");
+        small_flat(PointGroup::Exchange).save(&path).unwrap();
+        assert!(load_bincode::<Table6DFlat<f32>>(&path).is_ok());
+    }
+
+    /// Lookup indexes n_r × n_omega slabs of n_vertices², so a table holding
+    /// any other amount loads only to panic later.
+    #[test]
+    fn flat_table_needs_the_exact_data_length() {
+        for pg in [PointGroup::Asymmetric, PointGroup::ExchangeHalfTurn] {
+            assert!(small_flat(pg).validate_metadata().is_ok());
+            let slab = 9;
+            for len in [0, slab, 3 * slab, 2 * slab + 1] {
+                let mut t = small_flat(pg);
+                t.data.resize(len, 0.0);
+                assert!(t.validate_metadata().is_err(), "{pg:?} with {len} values");
+                let file = tempfile::NamedTempFile::new().unwrap();
+                save_bincode(&t, file.path()).unwrap();
+                assert!(Table6DFlat::<f32>::load(file.path()).is_err(), "{pg:?} loads {len} values");
+            }
+            // An empty grid with no data: lookup takes `% n_omega`.
+            for empty in [|t: &mut Table6DFlat<f32>| t.n_r = 0, |t: &mut Table6DFlat<f32>| t.n_omega = 0] {
+                let mut t = small_flat(pg);
+                empty(&mut t);
+                t.data.clear();
+                assert!(t.validate_metadata().is_err(), "{pg:?}: empty grid");
+            }
+            let mut t = small_flat(pg);
+            t.n_omega = usize::MAX;
+            assert!(t.validate_metadata().is_err(), "{pg:?}: overflowing slab count");
+        }
+    }
+
+    /// Invariant I1: files store a point group by variant index. Existing
+    /// tables hold 0 or 1, so new variants only append.
+    #[test]
+    fn point_group_variant_indices_are_stable() {
+        let index = |g: &PointGroup| {
+            let mut bytes = Vec::new();
+            write_bincode(g, &mut bytes).unwrap();
+            u32::from_le_bytes(bytes[..4].try_into().unwrap())
+        };
+        assert_eq!(index(&PointGroup::Asymmetric), 0);
+        assert_eq!(index(&PointGroup::Exchange), 1);
+        assert_eq!(index(&PointGroup::ExchangeHalfTurn), 2);
     }
 
     #[test]
