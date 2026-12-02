@@ -17,7 +17,10 @@ struct IcotableValue {
     repulsive: u32,
 }
 
+/// A level record. Geodesic levels use every field; lattice levels use
+/// `grid` for the frequency and `faces` for the per-master-face vertex ids.
 struct IcotableLevel {
+    scheme: u32,
     n_vertices: u32,
     grid: u32,
     cells: u32,
@@ -41,7 +44,7 @@ fn icotable_level(level: u32) -> IcotableLevel {
     return IcotableLevel(
         icotable_word(at), icotable_word(at + 1u), icotable_word(at + 2u),
         icotable_word(at + 3u), icotable_word(at + 4u), icotable_word(at + 5u),
-        icotable_word(at + 6u),
+        icotable_word(at + 6u), icotable_word(at + 7u),
     );
 }
 
@@ -146,6 +149,104 @@ fn icotable_locate(lv: IcotableLevel, dir: vec3<f32>) -> IcotableFace {
     return best;
 }
 
+/// Vertex id at lattice point (a, b) of the face whose ids start at `ids`, as lattice.rs
+/// tri_index; clamped into the triangle so no f32 rounding reads out of range.
+fn icotable_lattice_vertex(lv: IcotableLevel, ids: u32, a: i32, b: i32) -> u32 {
+    let n = i32(lv.grid);
+    let ca = u32(clamp(a, 0, n));
+    let cb = u32(clamp(b, 0, n - i32(ca)));
+    let tri = ca * (lv.grid + 1u) - ca * (max(ca, 1u) - 1u) / 2u + cb;
+    return icotable_word(ids + tri);
+}
+
+/// Barycentric weights of `dir` projected onto master face `face`.
+fn icotable_lattice_bary(face: u32, dir: vec3<f32>) -> vec3<f32> {
+    let plane = ICOTABLE_LATTICE_PLANE[face];
+    let pp = dir * (plane.w / dot(dir, plane.xyz));
+    let v2 = pp - ICOTABLE_LATTICE_P1[face];
+    let d20 = dot(v2, ICOTABLE_LATTICE_V0[face]);
+    let d21 = dot(v2, ICOTABLE_LATTICE_V1[face]);
+    let g = ICOTABLE_LATTICE_GRAM[face];
+    let beta = (g.z * d20 - g.y * d21) * g.w;
+    let gamma = (g.x * d21 - g.y * d20) * g.w;
+    return vec3<f32>(1.0 - beta - gamma, beta, gamma);
+}
+
+/// Closed-form lattice locate, as lattice.rs AnalyticLattice::locate.
+fn icotable_lattice_locate(lv: IcotableLevel, dir: vec3<f32>) -> IcotableFace {
+    let i = u32(dot(dir, ICOTABLE_LATTICE_SYMMETRY[0]) < 0.0);
+    let j = u32(dot(dir, ICOTABLE_LATTICE_SYMMETRY[1]) < 0.0);
+    let k = u32(dot(dir, ICOTABLE_LATTICE_SYMMETRY[2]) < 0.0);
+    let group = ((i * 2u + j) * 2u + k) * 4u;
+    let f0 = ICOTABLE_LATTICE_MAPPING[group];
+    // No EPS as on the CPU: 1e-12 is below f32 noise. The fallback below
+    // covers what a tolerance would.
+    let out0 = u32(dot(dir, ICOTABLE_LATTICE_EDGE0[f0]) < 0.0);
+    let out1 = u32(dot(dir, ICOTABLE_LATTICE_EDGE1[f0]) < 0.0);
+    let out2 = u32(dot(dir, ICOTABLE_LATTICE_EDGE2[f0]) < 0.0);
+    // Exact arithmetic is outside at most one edge. f32 noise at a corner can
+    // put it outside two, whose code would name a face missing that corner
+    // (or index past the group): take the candidate that best contains it.
+    let two_out = out0 + out1 + out2 > 1u;
+    var face = ICOTABLE_LATTICE_MAPPING[group + select(out0 + 2u * out1 + 3u * out2, 0u, two_out)];
+    var bary = icotable_lattice_bary(face, dir);
+    if two_out {
+        var best = min(bary.x, min(bary.y, bary.z));
+        for (var c = 0u; c < 4u; c++) {
+            let f = ICOTABLE_LATTICE_MAPPING[group + c];
+            let b = icotable_lattice_bary(f, dir);
+            let m = min(b.x, min(b.y, b.z));
+            if m > best { best = m; face = f; bary = b; }
+        }
+    }
+
+    // This master face's run of vertex ids.
+    let ids = lv.faces + face * ((lv.grid + 1u) * (lv.grid + 2u) / 2u);
+    let n = f32(lv.grid);
+    let ni = i32(lv.grid);
+    let u = bary * n;
+    let c = clamp(vec3<i32>(floor(u)), vec3<i32>(0), vec3<i32>(ni));
+    let fr = u - vec3<f32>(c);
+    // u+v+w = n, so the fractions sum to ≈1 (up triangle) or ≈2 (down), or
+    // 0 on a lattice vertex, whose weight the third up corner then takes.
+    if fr.x + fr.y + fr.z < 1.5 {
+        return IcotableFace(
+            vec3<u32>(
+                icotable_lattice_vertex(lv, ids, c.x + 1, c.y),
+                icotable_lattice_vertex(lv, ids, c.x, c.y + 1),
+                icotable_lattice_vertex(lv, ids, c.x, c.y),
+            ),
+            vec3<f32>(fr.x, fr.y, 1.0 - fr.x - fr.y),
+        );
+    }
+    return IcotableFace(
+        vec3<u32>(
+            icotable_lattice_vertex(lv, ids, c.x, c.y + 1),
+            icotable_lattice_vertex(lv, ids, c.x + 1, c.y),
+            icotable_lattice_vertex(lv, ids, c.x + 1, c.y + 1),
+        ),
+        vec3<f32>(1.0) - fr,
+    );
+}
+
+/// Containing face and barycentric weights, for the level's scheme.
+fn icotable_face(lv: IcotableLevel, dir: vec3<f32>) -> IcotableFace {
+    if lv.scheme == ICOTABLE_SCHEME_LATTICE { return icotable_lattice_locate(lv, dir); }
+    return icotable_locate(lv, dir);
+}
+
+/// Nearest vertex; on the lattice the locate corner with the largest weight
+/// (the last on a tie, as the CPU's max_by).
+fn icotable_nearest(lv: IcotableLevel, dir: vec3<f32>) -> u32 {
+    if lv.scheme != ICOTABLE_SCHEME_LATTICE { return icotable_nearest_vertex(lv, dir); }
+    let f = icotable_lattice_locate(lv, dir);
+    var best = 0u;
+    for (var i = 1u; i < 3u; i++) {
+        if f.bary[i] >= f.bary[best] { best = i; }
+    }
+    return f.vertices[best];
+}
+
 fn icotable_repulsive() -> IcotableValue {
     return IcotableValue(ICOTABLE_REPULSIVE, 1u);
 }
@@ -186,8 +287,8 @@ fn icotable_mesh_value(base: u32, n_v: u32, a: u32, b: u32) -> f32 {
 /// by the minimum weighted value so the exponentials stay in range; an
 /// unweighted deep well would underflow the rest in f32.
 fn icotable_interpolate(lv: IcotableLevel, base: u32, dir_a: vec3<f32>, dir_b: vec3<f32>, beta: f32) -> IcotableValue {
-    let fa = icotable_locate(lv, dir_a);
-    let fb = icotable_locate(lv, dir_b);
+    let fa = icotable_face(lv, dir_a);
+    let fb = icotable_face(lv, dir_b);
     var vals: array<f32, 9>;
     var weights: array<f32, 9>;
     var u_min = ICOTABLE_REPULSIVE;
@@ -221,8 +322,8 @@ fn icotable_lookup(r: f32, omega: f32, dir_a: vec3<f32>, dir_b: vec3<f32>, beta:
     let lv = icotable_level(tag >> ICOTABLE_LEVEL_SHIFT);
     let base = icotable_word(at + 1u);
     if kind == ICOTABLE_KIND_NEAREST {
-        let a = icotable_nearest_vertex(lv, normalize(dir_a));
-        let b = icotable_nearest_vertex(lv, normalize(dir_b));
+        let a = icotable_nearest(lv, normalize(dir_a));
+        let b = icotable_nearest(lv, normalize(dir_b));
         return icotable_value(icotable_mesh_value(base, lv.n_vertices, a, b));
     }
     return icotable_interpolate(lv, base, normalize(dir_a), normalize(dir_b), beta);
