@@ -1,55 +1,50 @@
 # icotable
 
-Icosphere-based 6D angular lookup tables for rigid molecule-molecule interactions.
+Icosphere lookup tables for rigid molecule–molecule and molecule–atom energies.
 
-## Overview
+| Interaction | Adaptive table | Uniform table |
+|---|---|---|
+| Molecule–molecule | `Table6DAdaptive` | `Table6DFlat` |
+| Molecule–atom | `Table3DAdaptive` | `Table3DFlat` |
 
-`icotable` stores pre-computed pairwise energies over six degrees of freedom
-(R, &omega;, &theta;&#x2081;&phi;&#x2081;, &theta;&#x2082;&phi;&#x2082;) using icosphere tessellation for the
-angular dimensions. Barycentric interpolation on the spherical mesh gives smooth energy
-surfaces from a discrete set of vertex samples.
+A 6D table uses separation, a dihedral angle, and two angular directions.
+A 3D table uses separation and one direction. Adaptive tables support
+geodesic and lattice subdivisions, with angular resolution that can vary
+with separation. Flat tables use a uniform angular mesh and support
+`f32` or `f16` energy storage.
 
-The crate provides:
+## Query a table
 
-- **`Table6DAdaptive<T>`** &mdash; adaptive 6D table with per-slab angular resolution.
-  Slabs are classified into four tiers based on angular gradients and Boltzmann weights:
-  *repulsive* (exp(&minus;&beta;U) &approx; 0, zero storage), *scalar* (single mean value),
-  *nearest-vertex* (no interpolation), or *interpolated* (full barycentric).
-  Includes Voronoi quadrature weights for correct angular integration.
-  The repulsive classification is temperature-dependent.
-- **`AdaptiveBuilder`** &mdash; drives the table generation protocol, taking
-  &beta; = 1/kT to classify repulsive slabs and angular gradients to decide
-  resolution and interpolation tier.
-- **`Table3DAdaptive<T>`** &mdash; adaptive 3D table (R, &theta;, &phi;) with per-R-slice
-  angular resolution for rigid body + single atom interactions. Uses the same
-  four-tier slab classification as `Table6DAdaptive`.
-- **`Adaptive3DBuilder`** &mdash; drives 3D table generation, analogous to
-  `AdaptiveBuilder` but for the three-dimensional (no dihedral) case.
-- **`Table6DFlat<T>`** &mdash; flat, bincode-serializable 6D representation with uniform
-  angular resolution. Generic over `f32` or `f16` (half-precision via
-  [`half`](https://crates.io/crates/half)). BFS vertex reordering improves cache locality.
-- **`Table6D`** &mdash; nested periodic table over (R, &omega;) with `IcoTable4D` angular layers,
-  used during table construction.
-- **`Table3DFlat<T>`** &mdash; flat, bincode-serializable 3D table (R, &theta;, &phi;) for
-  rigid body + single atom interactions (uniform resolution, legacy).
-- **`orient` / `inverse_orient`** &mdash; forward and inverse coordinate transforms between
-  6D table indices and quaternion + separation-vector representation.
-- **`IcoTable2D<T>`** &mdash; single-icosphere angular table with barycentric interpolation,
-  useful for mapping scalar fields on S&sup2;.
-- Icosphere mesh generation and vertex/face utilities built on
-  [`hexasphere`](https://crates.io/crates/hexasphere).
+Use `Lookup6D::pair_energy` for lab-frame poses. Supply B's position minus A's
+position and an inverse thermal energy `beta` in reciprocal table energy units.
 
-## Usage
+```rust
+use icotable::{lookup::Lookup6D, Table6DAdaptive, UnitQuaternion, Vector3};
 
-This crate is a shared dependency between:
+let table = Table6DAdaptive::<f32>::load("pair.bin.gz")?;
+let separation = Vector3::new(0.0, 0.0, 8.0);
+let orientation = UnitQuaternion::identity();
+let beta = 0.4;
+let pair = table.pair_energy(&separation, &orientation, &orientation, beta);
+println!("{}", pair.energy);
+```
 
-- [**Duello**](https://github.com/mlund/duello) &mdash; computes 6D energy tables by scanning
-  all orientations of two rigid molecules using `AdaptiveBuilder`,
-  and adaptive 3D tables for rigid body + single atom interactions
-  using `Adaptive3DBuilder`.
-- [**Faunus**](https://github.com/mlund/faunus-rs) &mdash; loads pre-computed tables for
-  O(1) energy lookups during Monte Carlo simulations. Supports both adaptive
-  and flat table formats with automatic format detection.
+Use `pair.energy` for Monte Carlo acceptance and `pair.mean_energy` for
+ensemble energy averages. Pair lookups return a repulsive wall below the
+table range and the metadata's tail correction above it, or zero without
+a tail. Use `Lookup3D::pair_energy` for a molecule–atom pair.
+
+## Generate a table
+
+Use `AdaptiveBuilder` or `Adaptive3DBuilder` to sample the builder's vertex
+directions in order of increasing separation. Call `set_slab` for each slab
+and `finish_r_slice` after filling the slice. The builder also exposes
+quadrature weights for angular averages. For 6D poses, generate and query
+with the same [twist convention](DEGENERACY.md).
+
+The [GPU module](src/gpu.rs) packs adaptive 6D tables and supplies WGSL
+lookup functions. [Duello](https://github.com/mlund/duello) generates tables and
+[Faunus](https://github.com/mlund/faunus-rs) uses them in simulations.
 
 ## License
 

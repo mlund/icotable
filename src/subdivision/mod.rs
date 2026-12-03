@@ -5,7 +5,7 @@
 //! direction to its containing cell. Everything above the single sphere (the
 //! pair-of-spheres 4D structure, R/ω, interpolation) is scheme-agnostic.
 //!
-//! `hexasphere` usage is confined to [`geodesic`]; no other module may touch it.
+//! The [`geodesic`](crate::subdivision::geodesic) module owns the `hexasphere` integration.
 
 pub mod geodesic;
 pub mod lattice;
@@ -33,8 +33,7 @@ pub enum Subdivision {
     /// Conventional geodesic icosphere (hexasphere), located by spatial search.
     #[default]
     Geodesic,
-    /// Jeremi's regular planar lattice on each icosahedron face, with a
-    /// closed-form locator (no search).
+    /// Planar triangular lattice on each icosahedron face with closed-form lookup.
     Lattice,
 }
 

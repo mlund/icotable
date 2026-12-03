@@ -1,9 +1,4 @@
-//! The **Geodesic** subdivision: a conventional geodesic icosphere (the
-//! `hexasphere` crate), distributed near-uniformly on the sphere and located by
-//! spatial search.
-//!
-//! This is the **only** module permitted to use the `hexasphere` crate. All
-//! geodesic mesh generation lives here, behind the [`crate::subdivision`] seam.
+//! Geodesic icospheres with spatial lookup and spherical quadrature.
 
 use std::f64::consts::PI;
 
@@ -90,9 +85,7 @@ pub fn make_vertices(icosphere: &IcoSphere) -> Vec<Vertex> {
         .collect()
 }
 
-/// Build the geodesic mesh at subdivision level `n_div` — vertices, weights, and
-/// neighbors — from a **single** adjacency pass (consolidates what used to be
-/// separate `make_vertices` + `make_weights` calls, each building adjacency).
+/// Build vertices, neighbors, and quadrature weights from one adjacency pass.
 pub(crate) fn build_mesh(n_div: usize) -> MeshData {
     let ico = make_icosphere_by_ndiv(n_div);
     let points = ico.raw_points();

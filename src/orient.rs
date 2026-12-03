@@ -1,5 +1,6 @@
-//! Forward and inverse coordinate transforms between 6D table coordinates
-//! and quaternion + separation representations used in simulations.
+//! Convert between 6D table coordinates and rigid poses.
+//!
+//! Use [`crate::lookup::Lookup6D::twist`] to select a table's convention.
 
 use crate::{UnitQuaternion, Vector3};
 use nalgebra::{Quaternion, UnitVector3};
@@ -276,12 +277,8 @@ pub(crate) fn half_turn_transported_omegas(
     std::array::from_fn(|i| std::array::from_fn(|j| phase[i] - delta[j]))
 }
 
-/// Forward: 6D point → (quaternion_a, quaternion_b, separation vector).
-///
-/// Molecule A sits at origin with identity orientation.
-/// Molecule B is placed at distance `r` along the direction `vertex_i`,
-/// rotated so that its local axis aligns with `vertex_j` and the
-/// dihedral angle between them is `omega`.
+/// Convert [`Twist::Legacy`] coordinates to a rigid pose.
+/// A is unrotated at the origin. The returned separation points from A to B.
 pub fn orient(
     r: f64,
     omega: f64,
@@ -303,10 +300,8 @@ pub fn orient(
     (UnitQuaternion::identity(), q_b, separation)
 }
 
-/// Inverse: separation vector + quaternions → (R, ω, dir_a, dir_b).
-///
-/// Given the mass-center separation and orientation quaternions of two
-/// rigid molecules, recover the 6D table coordinates for lookup.
+/// Convert a rigid pose to [`Twist::Legacy`] coordinates.
+/// The separation points from A to B and both quaternions are in the lab frame.
 pub fn inverse_orient(
     separation: &Vector3,
     q_a: &UnitQuaternion,
@@ -438,7 +433,7 @@ mod tests {
     }
 
     /// The frame pole −p and directions near it, where F(d) is least stable,
-    /// plus ±z, which are lattice vertices and must now be ordinary.
+    /// plus the lattice vertices ±z.
     fn pole_dirs() -> Vec<Vector3> {
         let tangent = pole().cross(&Vector3::y()).normalize();
         let mut dirs = vec![pole(), NEG_Z, Z, Vector3::x()];

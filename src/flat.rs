@@ -20,8 +20,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// The one encoding for files and bytes alike, so they stay interchangeable.
-/// Matches the bincode 1 defaults used by tables written before this existed.
+/// Shared bincode encoding for table files and byte buffers.
 fn bincode_options(limit: u64) -> impl bincode::Options {
     use bincode::Options;
     bincode::options()
@@ -589,23 +588,19 @@ pub enum PointGroup {
     /// No exploitable symmetry (hetero-dimer or unknown).
     #[default]
     Asymmetric,
-    /// Homo-dimer exchange symmetry: E(A,B) = E(B,A). Off the grid the two
-    /// lookup orders still differ; [`crate::lookup::Lookup6D::pair_energy`]
-    /// combines them.
+    /// Identical molecules in [`Twist::Legacy`] coordinates. Pair lookup
+    /// combines both body orders in Boltzmann space.
     Exchange,
-    /// Homo-dimer in [`Twist::HalfTurn`] coordinates, where exchange only
-    /// swaps the directions, with symmetric slabs. One lookup suffices.
-    /// Appended so that existing bincode tables keep their variant indices.
+    /// Identical molecules in [`Twist::HalfTurn`] coordinates. Exchange swaps
+    /// the two directions and preserves ω. Pair lookup uses one canonical order.
     ///
-    /// `pair_energy` trusts the slabs to be symmetric. Loading, saving and
-    /// GPU packing check it; a table built in memory should call
-    /// `validate_metadata` once before use.
+    /// All angular slabs must be symmetric. Adaptive mesh slabs at each
+    /// separation must share a mesh level. Validate in-memory tables before use.
     ExchangeHalfTurn,
 }
 
 impl PointGroup {
-    /// A homo-dimer table, in either twist convention. Test this rather than
-    /// `== Exchange`, which misses [`Self::ExchangeHalfTurn`].
+    /// Whether this point group has exchange symmetry.
     pub fn is_exchange(&self) -> bool {
         matches!(self, Self::Exchange | Self::ExchangeHalfTurn)
     }
@@ -625,7 +620,7 @@ impl PointGroup {
     }
 }
 
-/// Optional metadata attached to a 6D table for tail corrections beyond the table cutoff.
+/// Table symmetry, generation conditions, and long-range tail corrections.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct TableMetadata {
     /// Tail correction terms evaluated as sum of `C * exp(-κr) / r^p`.
@@ -638,9 +633,7 @@ pub struct TableMetadata {
     pub temperature: Option<f64>,
     /// Coulomb prefactor e²/(4πε₀εᵣ) in kJ·Å/mol/e², multiplied into all tail terms.
     pub electric_prefactor: Option<f64>,
-    /// Point group symmetry of the molecule pair.
-    /// Defaults to `Asymmetric` so tables generated before this field was added
-    /// deserialize correctly without breaking the bincode format.
+    /// Point group and twist convention used to generate the table.
     #[serde(default)]
     pub point_group: PointGroup,
 }
@@ -712,12 +705,8 @@ pub struct Table6DFlat<T: num_traits::Float> {
     locator: OnceLock<FaceGrid>,
 }
 
-/// Leads every HalfTurn flat file. Readers before HalfTurn fail on its
-/// variant, then try the metadata-free layout, which ignores trailing bytes
-/// and would return the energies with the twist convention dropped. Read as
-/// either layout, these words put u64::MAX where the vertex count goes, so
-/// both decodes run out of file and fail. Other tables are written unmarked,
-/// as older readers expect.
+/// HalfTurn file marker. Its sentinel vertex count prevents a marked file
+/// from decoding as an unmarked flat table without its twist metadata.
 const HALF_TURN_MARK: [u64; 8] = [
     u64::from_le_bytes(*b"icotable"),
     u64::from_le_bytes(*b"halfturn"),
@@ -729,8 +718,7 @@ const HALF_TURN_MARK: [u64; 8] = [
     u64::MAX,
 ];
 
-/// Legacy layout without metadata — bincode is not self-describing, so adding
-/// `metadata` changed the wire format and old files need a separate struct.
+/// Flat table layout without metadata.
 #[derive(Serialize, Deserialize)]
 struct Table6DFlatLegacy<T: num_traits::Float> {
     rmin: f64,

@@ -1,16 +1,6 @@
-//! Direction→cell `locate` throughput: geodesic search vs. lattice closed-form,
-//! at matched vertex counts.
+//! Compare geodesic and lattice face location at matched vertex counts.
 //!
 //! Run with: `cargo bench --bench locate`
-//!
-//! Both schemes produce `10·(n_div+1)²+2` vertices at a given `n_div`, so each
-//! `n_div` row compares the two locators on identical mesh sizes. Each timed
-//! sample runs a tight batch (no per-call `black_box` barrier); `ItemsCount`
-//! reports throughput — invert for ns/lookup (100 Mitem/s = 10 ns/lookup).
-//!
-//! Note: absolute ns/lookup are only representative on a non-throttled CPU
-//! (disable power-saving / keep the machine plugged in). The geodesic-vs-lattice
-//! *ratio* is robust to throttling, since both run under identical conditions.
 
 use divan::{black_box, counter::ItemsCount, Bencher};
 use icotable::{MeshLevel, Subdivision, Vector3};
