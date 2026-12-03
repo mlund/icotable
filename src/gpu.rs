@@ -1,9 +1,9 @@
-//! GPU port of [`Table6DAdaptive`] lookups: packed buffers plus WGSL.
+//! WGSL lookups for [`Table6DAdaptive`].
 //!
-//! The table is flattened into two `u32` arrays, since WebGPU allows only a
-//! few storage buffers per shader. The WGSL from [`wgsl`] reads them through
-//! two functions the caller defines, so it fixes no bindings, and a caller
-//! may split the (large) energies over several:
+//! Upload [`GpuTable::words`](crate::gpu::GpuTable::words) and [`GpuTable::energies`](crate::gpu::GpuTable::energies)
+//! as `u32` storage buffers.
+//! Append [`wgsl`](crate::gpu::wgsl) to a shader that defines these accessors. The accessors
+//! can also read from split buffers.
 //!
 //! ```wgsl
 //! @group(0) @binding(0) var<storage, read> words: array<u32>;
@@ -12,26 +12,14 @@
 //! fn icotable_energy_word(i: u32) -> u32 { return energies[i]; }
 //! ```
 //!
-//! Word layout: a header (`HEADER_LEN` words, see the `H_*` indices), one
-//! slab record of two words per (R, ω) slab, each R slice's mesh level (for
-//! HalfTurn's transported stencil), the tail records, then one
-//! level record of `LEVEL_LEN` words per mesh level (scheme tag first),
-//! followed by the levels' locator data: a geodesic level's per-cell vertex
-//! and face lists, face records (ids and edge normals as f32 bits) and vertex
-//! positions (f32 bits), or a lattice level's per-master-face vertex ids (its
-//! classifier geometry is WGSL constants); then, for HalfTurn's transport,
-//! every level's vertex positions followed by their frame axes (f32 bits).
-//! Energies hold the mesh slab energies, indexed by slab offsets as on the
-//! CPU: one f32 per word, or two f16 per word (low half first). They are u32
-//! because two f16 stored as one f32 can read back as a NaN or a flushed
-//! denormal.
+//! Call `icotable_pair_energy` with the lab-frame separation B − A, unit
+//! quaternions in `(x, y, z, w)` order, and positive inverse thermal energy.
+//! The returned `IcotableValue` has a free energy and a repulsive flag.
+//! Call `icotable_lookup` for direct table coordinates.
 //!
-//! The lookup runs in f32. It agrees with the CPU except in rare edge cases:
-//! directions within ~1e-3 rad of a body's −z axis (where ω is ill-defined
-//! and the anti-parallel branch differs), R within an f32 ulp of a bin edge,
-//! near-ties between nearest vertices, and on HalfTurn tables ω within ~1e-5
-//! rad of a bin beside one many kT deeper: f32's ~1e-6 rad noise in ω is
-//! amplified by e^{βΔu} there (kT at Δu = 20 kT and 1e-6 rad).
+//! Use packed buffers with the WGSL from the same crate version. The shader
+//! computes in f32. Rounding can affect bin selection, wall classification,
+//! and interpolation near deep wells.
 
 use crate::adaptive::{SlabResolution, Table6DAdaptive};
 use crate::{subdivision, PointGroup};
@@ -138,13 +126,9 @@ pub enum Precision {
     F16,
 }
 
-/// A table packed for the GPU; upload both arrays as storage buffers. Large
-/// tables can exceed WebGPU's default 128 MiB binding limit, so check both
-/// arrays' byte sizes against the adapter's `max_storage_buffer_binding_size`.
-/// Energies dominate: split them or use [`Precision::F16`].
-///
-/// Read-only, so the arrays can't disagree with the header that tells the
-/// shader how energies are packed.
+/// Packed metadata and energies for GPU lookup.
+/// Check both buffer sizes against the device's binding limit. Split
+/// large buffers or use [`Precision::F16`] to reduce mesh energy storage.
 #[derive(Clone, Debug)]
 pub struct GpuTable {
     words: Vec<u32>,
@@ -152,8 +136,7 @@ pub struct GpuTable {
 }
 
 impl GpuTable {
-    /// Header, slab and level records, tail terms, locator grids and vertex
-    /// positions.
+    /// Packed table metadata, slab records, and locator data.
     pub fn words(&self) -> &[u32] {
         &self.words
     }
@@ -179,10 +162,10 @@ impl GpuTable {
         Self::new_with(table, Precision::F32)
     }
 
-    /// Fails for an inconsistent grid or slab layout, for tables
-    /// holding NaN or −∞, which would otherwise pass as
-    /// repulsive and hide broken data, at f16 for energies below −65504,
-    /// which it can't represent, and for tail coefficients beyond f32.
+    /// Pack a table with the requested mesh energy storage precision.
+    ///
+    /// Returns an error for an invalid grid, slab layout, or metadata,
+    /// for NaN or −∞ energies, or when a value exceeds the supported range.
     pub fn new_with(table: &Table6DAdaptive<f32>, precision: Precision) -> Result<Self> {
         // As on load: the shader trusts the grid and slab offsets blindly.
         table.check_grid()?;
@@ -1222,7 +1205,7 @@ mod tests {
     /// so nothing may snap ω onto a bin there: no jump, no dropped weight.
     /// Walking ω off a bin toward the well, the CPU falls steadily, and the
     /// GPU matches it up to f32's ω noise: it lies between the CPU's energies
-    /// 1e-6 rad either side. Offsets straddle the 2e-6 rad snap this replaces.
+    /// 1e-6 rad either side.
     #[test]
     fn half_turn_deep_omega_well_survives_beside_a_bin() {
         use crate::lookup::Lookup6D;
@@ -1570,7 +1553,7 @@ mod tests {
     }
 
     /// Exchange walls at extreme β, on a table with several
-    /// mesh levels (vertex positions now live in the word array).
+    /// mesh levels (vertex positions are packed in the word array).
     #[test]
     fn exchange_walls_at_extreme_beta_and_mixed_levels() {
         let mut table = decaying_table(1.0);

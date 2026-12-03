@@ -1,27 +1,16 @@
-//! HalfTurn lookups with the pose carried to each stencil vertex pair.
+//! HalfTurn interpolation in the stencil vertices' local frames.
 //!
-//! A HalfTurn table stores ω in a frame field F(d), and any frame field on a
-//! sphere jumps somewhere (its pole −p). Interpolating neighbouring vertices
-//! at one numeric ω mixes physically different twists near that pole, so
-//! the energy jumps there however fine the mesh. Instead each vertex pair
-//! reads the ω of the query's relative orientation transported to it along
-//! the shortest arcs (see [`crate::orient::half_turn_transported_omegas`]), between
-//! its two bracketing ω bins, and the 18 samples combine with the
-//! barycentric and ω weights. The result is continuous in the pose.
+//! Transport the relative orientation along shortest arcs to each vertex
+//! pair. Interpolate periodically in ω there and combine with barycentric
+//! weights. The lookup is independent of the query frame at its pole.
 
 use crate::boltzmann::{combine, Interpolated};
 use crate::ico::Face;
 use crate::Vector3;
 
-/// The ω bins either side of `omega`, within one turn of zero, and their
-/// weights. Bins sit at k·`step`; the last bin's gap to 2π (bin 0) is its
-/// own, since `step` needn't divide 2π exactly. Each weight comes from its
-/// own distance, never as 1 − the other, and just below the seam from −ω
-/// itself rather than 2π + ω, which in f32 rounds a small ω away: a small
-/// weight beside a deep bin is amplified by e^{βΔu}. No snap onto a bin: any cutoff would make a
-/// jump, and drop real weight beside a deep bin, where the Boltzmann
-/// interpolant is steepest. A grid node so reads its entry to ω's rounding
-/// (~1e-15 rad) times e^{βΔu}. gpu.wgsl icotable_omega_bracket mirrors this.
+/// Bracketing ω bins and their weights, including the final gap to 2π.
+/// Compute each weight from its own distance to preserve small contributions
+/// near a bin. Use the signed distance directly just below the periodic seam.
 pub(crate) fn omega_bracket(
     omega: f64,
     (step, inv_step): (f64, f64),

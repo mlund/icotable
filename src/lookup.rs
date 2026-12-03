@@ -1,9 +1,4 @@
-//! Scheme-independent lookup traits for tabulated interaction tables.
-//!
-//! A caller queries an energy table through these traits without knowing how it
-//! is stored or which icosphere subdivision it uses. This keeps the subdivision
-//! and interpolation scheme an implementation detail, so a table backed by a
-//! different scheme can be substituted behind the same interface.
+//! Lookup traits for tabulated energies in table coordinates or lab poses.
 
 use crate::boltzmann::combine;
 pub use crate::boltzmann::Interpolated;
@@ -31,9 +26,7 @@ pub trait TabulatedInteraction {
 /// Lookup over a 6D molecule–molecule table: separation, dihedral, and the two
 /// molecules' body-frame orientations.
 pub trait Lookup6D: TabulatedInteraction {
-    /// The convention mapping this table's (r, ω, dir_a, dir_b) to poses,
-    /// from its point group. Ask the table, not a free function, wherever a
-    /// pose meets its coordinates: placing a table entry, or reading one.
+    /// Coordinate convention for converting between this table and rigid poses.
     fn twist(&self) -> Twist {
         self.metadata().map_or(Twist::Legacy, |m| m.point_group.twist())
     }
@@ -41,9 +34,13 @@ pub trait Lookup6D: TabulatedInteraction {
     /// Interpolated free and mean energy at separation `r`, dihedral angle
     /// `omega`, and body-frame directions `dir_a`, `dir_b`.
     ///
-    /// `beta = Some(β)` applies Boltzmann weighting across the interpolation
-    /// stencil; `None` is plain linear interpolation, where the two energies are
-    /// equal. Boltzmann weighting reduces to linear interpolation as β→0.
+    /// The dihedral is in radians. A finite positive `beta` in reciprocal energy
+    /// units selects Boltzmann interpolation. With `None`, both fields give
+    /// the linearly interpolated energy. Out-of-range radii return zero.
+    ///
+    /// HalfTurn lookup transports the pose to each vertex pair and interpolates
+    /// between periodic dihedral bins. Other 6D tables use the nearest dihedral
+    /// bin. All use the nearest radial bin.
     fn interpolate(
         &self,
         r: f64,
@@ -53,10 +50,8 @@ pub trait Lookup6D: TabulatedInteraction {
         beta: Option<f64>,
     ) -> Interpolated;
 
-    /// On a HalfTurn table, [`Self::interpolate`] from B's orientation
-    /// relative to A, `q` = Q_a⁻¹Q_b, rather than ω: it reads no frame at
-    /// (a, b), so `pair_energy` passes it straight through. The default
-    /// converts to ω.
+    /// HalfTurn interpolation from the relative orientation `q = Q_a⁻¹Q_b`.
+    /// The default implementation converts it to ω.
     #[doc(hidden)]
     fn interpolate_relative(
         &self,
@@ -85,20 +80,24 @@ pub trait Lookup6D: TabulatedInteraction {
     /// Energy of a rigid pair, Boltzmann-interpolated at `beta`, from B's
     /// lab-frame offset `separation` (b − a) and both lab orientations.
     ///
-    /// Below `rmin` it is +∞, so bodies can't pass through each other, and
-    /// beyond `rmax` the tail correction.
+    /// Returns +∞ below the radial range and the tail correction above it.
+    /// [`Exchange`](crate::PointGroup::Exchange) combines both body orders with
+    /// equal Boltzmann weights. [`ExchangeHalfTurn`](crate::PointGroup::ExchangeHalfTurn)
+    /// uses one canonical body order.
     ///
-    /// For [`PointGroup::Exchange`] tables E(A,B) = E(B,A), but the two lookup
-    /// orders read different dihedral bins and faces, and near walls can differ
-    /// by thousands of kT. Both are combined as two equally likely stencils: the
-    /// result is the same whichever body comes first, as detailed balance needs,
-    /// and keeps each order's orientational average of exp(−βu), which the
-    /// table's PMF is. Averaging energies would underweight every pose where
-    /// they disagree.
+    /// # Example
     ///
-    /// [`PointGroup::ExchangeHalfTurn`] tables need neither: exchange only
-    /// swaps their directions, so one lookup in a canonical body order gives
-    /// the same energy, bit for bit, whichever body comes first.
+    /// ```no_run
+    /// use icotable::{lookup::Lookup6D, Table6DAdaptive, UnitQuaternion, Vector3};
+    ///
+    /// let table = Table6DAdaptive::<f32>::load("pair.bin.gz")?;
+    /// let separation = Vector3::new(0.0, 0.0, 8.0);
+    /// let orientation = UnitQuaternion::identity();
+    /// let beta = 0.4;
+    /// let pair = table.pair_energy(&separation, &orientation, &orientation, beta);
+    /// println!("{}", pair.energy);
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
     ///
     /// # Panics
     /// If `separation` isn't finite, or `beta` isn't finite and positive.
@@ -148,13 +147,12 @@ pub trait Lookup6D: TabulatedInteraction {
 /// table's energy unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PairEnergy {
-    /// Free energy w. Use for MC acceptance, not for ⟨U⟩.
+    /// Interpolated free energy for Monte Carlo acceptance.
     pub energy: f64,
-    /// ⟨u⟩ = ∂(βw)/∂β. Sum this to report ⟨U⟩.
+    /// Boltzmann-weighted mean energy for ensemble averages.
     pub mean_energy: f64,
-    /// |exp(−βu₁) − exp(−βu₂)| between the two lookup orders of an exchange
-    /// table: how much they disagree at this pose. Zero for one lookup. Orders
-    /// that agree can still both be wrong, so this bounds no error.
+    /// Absolute difference between the two Boltzmann factors for legacy
+    /// exchange. Zero for single-order lookups.
     pub order_mismatch: f64,
 }
 
@@ -385,7 +383,6 @@ mod tests {
     /// Invariant: a HalfTurn lookup is continuous through the frame pole −p,
     /// where ω's frame jumps: every path in reaches one value, at every mesh
     /// level, and that value nears the exact energy as the mesh refines.
-    /// (Without transport the paths disagree by ~15 kT at any level.)
     #[test]
     fn half_turn_is_continuous_through_the_frame_pole() {
         let p = -Vector3::from(crate::orient::FRAME_AXIS);

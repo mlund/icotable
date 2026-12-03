@@ -1,11 +1,5 @@
-//! The **Lattice** subdivision: Jeremi's regular planar lattice on each
-//! icosahedron face, with a closed-form locator (~6 ns, no search).
-//!
-//! Generated directly by barycentric enumeration (no half-edge mesh). Reuses
-//! Jeremi's geometric core — the 12-vertex icosahedron, the 20 master faces, and
-//! the sign-bit master-face classifier — but locates via standard triangular-
-//! lattice point location (containing sub-triangle + barycentric weights), and
-//! stores a deduplicated vertex graph for interpolation.
+//! Planar triangular subdivision of the icosahedron with closed-form
+//! point location and radial barycentric weights.
 
 use super::MeshData;
 use crate::ico::Face;

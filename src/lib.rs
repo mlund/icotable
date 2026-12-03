@@ -1,22 +1,13 @@
 #![warn(missing_docs)]
 #![allow(clippy::trait_duplication_in_bounds)] // triggered by GetSize derive macro
-//! Icosphere-based 6D angular lookup tables for rigid molecule-molecule interactions.
+//! Icosphere lookup tables for rigid molecule–molecule and molecule–atom energies.
 //!
-//! Stores pre-computed pairwise energies over six degrees of freedom
-//! (R, ω, θ₁φ₁, θ₂φ₂) using icosphere tessellation for the angular dimensions.
-//!
-//! # Table types
-//!
-//! - [`Table6DAdaptive`] — adaptive resolution per (R, ω) slab. Slabs are
-//!   classified as repulsive, scalar, nearest-vertex, or fully interpolated
-//!   based on angular gradients. Built via [`AdaptiveBuilder`].
-//! - [`Table6DFlat`] — uniform angular resolution across all separations (legacy).
-//! - [`Table3DFlat`] — 3D table (R, θ, φ) for rigid body + single atom interactions.
-//!
-//! Both 6D formats support optional [`TableMetadata`] with tail correction
-//! terms for extrapolation beyond the table cutoff.
+//! Use [`AdaptiveBuilder`] and [`Adaptive3DBuilder`] to generate tables.
+//! Use [`lookup::Lookup6D`] for [`Table6DAdaptive`] and [`Table6DFlat`], or
+//! [`lookup::Lookup3D`] for [`Table3DAdaptive`] and [`Table3DFlat`].
+//! The [`gpu`] module supplies packed buffers and WGSL for adaptive 6D tables.
 
-/// Adaptive 6D tables with per-R-slice resolution for fast generation and compact storage.
+/// Adaptive 3D and 6D tables and their builders.
 pub mod adaptive;
 mod boltzmann;
 /// Portable, flat representations of angular tables for file I/O and fast lookup.

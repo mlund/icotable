@@ -1,19 +1,9 @@
-//! Adaptive 6D tables with per-R-slice resolution.
+//! Adaptive angular tables with a shared mesh resolution per radial slice.
 //!
-//! [`Table6DAdaptive`] stores angular data at varying icosphere resolutions
-//! across radial slices. Each (R, ω) slab is classified into one of four tiers
-//! based on angular gradients and Boltzmann weights:
-//!
-//! - **Repulsive** — all `exp(−βU) < 10⁻⁴`; zero storage, lookup returns ∞.
-//! - **Scalar** — nearly isotropic; single mean value.
-//! - **Nearest-vertex** — smooth surface; lookup without interpolation.
-//! - **Interpolated** — full barycentric interpolation on icosphere faces.
-//!
-//! [`AdaptiveBuilder`] drives the table generation protocol: it provides
-//! vertex directions and quadrature weights per resolution level, accepts
-//! batched energy results, and classifies slabs after each R-slice.
-//! The repulsive classification uses `β = 1/kT` from the generation
-//! temperature, making the table temperature-dependent.
+//! Builders classify slabs using angular gradients and Boltzmann weights at
+//! the generation temperature. They can reduce the mesh resolution as
+//! separation increases. HalfTurn lookup transports the relative pose
+//! across mesh vertices and interpolates in the dihedral dimension.
 
 use crate::boltzmann::{combine, Interpolated};
 use crate::flat::{from_gz_bincode, load_bincode, save_bincode, to_gz_bincode, TableMetadata};
@@ -25,15 +15,15 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Boltzmann weight floor: slabs where `exp(−βU) < BOLTZMANN_FLOOR` for all
-/// orientations are thermodynamically dead (MC always rejects). ~9 kT.
+/// A slab is classified as repulsive if all sampled Boltzmann weights
+/// are below this floor.
 const BOLTZMANN_FLOOR: f64 = 1e-4;
 
 // ---------------------------------------------------------------------------
 // MeshLevel
 // ---------------------------------------------------------------------------
 
-/// Pre-built icosphere at one subdivision level with BFS-reordered vertices.
+/// Icosphere vertices, neighbors, and quadrature weights at one subdivision level.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeshLevel {
     /// Subdivision level (0, 1, 2, 3, …).
@@ -50,10 +40,7 @@ pub struct MeshLevel {
     pub weights: Vec<f64>,
     /// Neighbor indices per vertex (BFS-reordered).
     pub neighbors: Vec<Vec<u16>>,
-    /// Which subdivision produced this mesh; drives locator rebuild on load.
-    /// `#[serde(default)]` only helps self-describing formats — bincode (the
-    /// table loader) is not one, so adaptive tables saved before this field was
-    /// added must be regenerated rather than loaded.
+    /// Subdivision scheme used to reconstruct the locator on load.
     #[serde(default)]
     subdivision: Subdivision,
     /// Lazy direction→cell locator, rebuilt per `subdivision`.
@@ -208,30 +195,20 @@ impl crate::mesh::AngularMesh for MeshLevel {
 // SlabResolution
 // ---------------------------------------------------------------------------
 
-/// Resolution for a single (R, ω) slab.
-///
-/// Three tiers reduce storage and lookup cost for regions of the 6D energy
-/// surface where full angular resolution is unnecessary:
-/// - **Repulsive**: overlapping configurations where exp(−βu) ≈ 0; MC always
-///   rejects, so the exact energy is irrelevant. Zero storage.
-/// - **Scalar**: nearly isotropic slabs collapsed to a single mean value.
-/// - **Mesh**: angular data stored on an icosphere. When the gradient is small,
-///   nearest-vertex lookup (1 read) replaces barycentric interpolation (9 reads
-///   + 9 FMAs), which also eliminates 9 exp() calls in the Boltzmann path.
+/// Storage and lookup mode for a radial or (R, ω) slab.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SlabResolution {
-    /// Angular mesh with optional barycentric interpolation.
+    /// Energies stored on an angular mesh.
     Mesh {
-        /// Index into `Table6DAdaptive::levels`.
+        /// Index into the table's mesh levels.
         level: u8,
-        /// When `false`, lookup returns the nearest-vertex value (1 read)
-        /// instead of full barycentric interpolation (9 reads + 9 FMAs).
+        /// Selects barycentric or nearest-vertex lookup. HalfTurn
+        /// interpolation uses vertex energies from either mesh mode.
         interpolate: bool,
     },
-    /// Fully isotropic: single scalar value (no angular dependence).
+    /// A single mean energy for the slab.
     Scalar(f32),
-    /// All orientations are strongly repulsive (above energy threshold).
-    /// Stores nothing; lookup returns infinity.
+    /// A wall with zero Boltzmann weight and no stored energies.
     Repulsive,
 }
 
@@ -239,11 +216,8 @@ pub enum SlabResolution {
 // Table6DAdaptive
 // ---------------------------------------------------------------------------
 
-/// Adaptive 6D lookup table with per-slab resolution.
-///
-/// Slabs at long range use coarser meshes or scalar values, reducing both
-/// memory footprint and generation cost. The lookup hot path dispatches
-/// per-slab to either scalar return or mesh interpolation.
+/// Adaptive 6D lookup table with a mesh resolution per radial slice and
+/// a [`SlabResolution`] per (R, ω) bin.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Table6DAdaptive<T: num_traits::Float> {
     /// Minimum radial distance.
@@ -267,14 +241,13 @@ pub struct Table6DAdaptive<T: num_traits::Float> {
     pub(crate) slab_offsets: Vec<u32>,
     /// Contiguous storage for all Mesh slab data.
     pub data: Vec<T>,
-    /// Optional metadata for tail corrections beyond the table cutoff.
+    /// Optional symmetry, generation conditions, and tail corrections.
     pub metadata: Option<TableMetadata>,
 }
 
 impl<T: num_traits::Float + Serialize + serde::de::DeserializeOwned> Table6DAdaptive<T> {
     /// Save to a bincode file (gzip-compressed if path ends in `.gz`).
-    /// Refuses a table its own loader would reject, as with asymmetric
-    /// exchange slabs, rather than fail on reading it back.
+    /// Validates table metadata and HalfTurn slab invariants.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         self.validate_metadata()?;
         save_bincode(self, path.as_ref())
@@ -287,14 +260,13 @@ impl<T: num_traits::Float + Serialize + serde::de::DeserializeOwned> Table6DAdap
     }
 
     /// Gzipped bincode bytes, for callers without a filesystem (e.g. WASM).
-    /// Refuses what [`from_bytes`](Self::from_bytes) would, as [`Self::save`].
+    /// Validates table metadata and HalfTurn slab invariants.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.validate_metadata()?;
         to_gz_bincode(self)
     }
 
-    /// Inverse of [`to_bytes`](Self::to_bytes). Bytes may come from an untrusted
-    /// file, so the table is checked here rather than failing inside a lookup.
+    /// Decode [`Self::to_bytes`] output and validate the grid, meshes, and slabs.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         from_gz_bincode::<Self>(bytes)?.checked()
     }
@@ -408,9 +380,8 @@ impl<T: num_traits::Float + Serialize + serde::de::DeserializeOwned> Table6DAdap
         Ok(())
     }
 
-    /// Validate that the metadata is self-consistent and that the data meets
-    /// it: an [`crate::PointGroup::ExchangeHalfTurn`] table needs symmetric
-    /// slabs, which `pair_energy` trusts.
+    /// Validate tail metadata, HalfTurn slab symmetry, and the shared mesh
+    /// level required within each HalfTurn radial slice.
     pub fn validate_metadata(&self) -> Result<()> {
         if let Some(m) = &self.metadata {
             m.validate()?;
@@ -440,7 +411,7 @@ impl<T: num_traits::Float + Into<f64>> Table6DAdaptive<T> {
     /// - Scalar slabs: the scalar value replicated for all vertex pairs.
     /// - Repulsive slabs: `f64::INFINITY` for all vertex pairs.
     ///
-    /// Returns `None` if all slabs are Repulsive, or if `ri` is out of range.
+    /// Returns `None` if the slice has no mesh slabs or is out of range.
     pub fn energies_at_r(&self, ri: usize) -> Option<(Vec<f64>, &MeshLevel)> {
         if ri >= self.n_r {
             return None;
@@ -747,9 +718,7 @@ pub struct AdaptiveBuilder {
     n_omega: usize,
     omega_step: f64,
     gradient_threshold: f64,
-    /// Inverse thermal energy 1/kT (mol/kJ). Used to test whether all
-    /// Boltzmann weights in a slab are negligible (expm1(-βU) ≈ −1),
-    /// replacing the old energy-based repulsive threshold.
+    /// Inverse thermal energy used to classify slabs.
     beta: f64,
     levels: Vec<MeshLevel>,
     /// Current n_div index into `levels`. Monotonically decreases.
@@ -794,8 +763,7 @@ impl AdaptiveBuilder {
         )
     }
 
-    /// Like [`new`](Self::new) but with an explicit subdivision scheme for the
-    /// angular meshes (the future `--locator` CLI choice).
+    /// Like [`Self::new`], with an explicit angular subdivision scheme.
     #[allow(clippy::too_many_arguments)]
     pub fn with_subdivision(
         subdivision: Subdivision,
@@ -905,13 +873,14 @@ impl AdaptiveBuilder {
     /// Per-slab classification (checked in order):
     /// 1. **Repulsive** — all Boltzmann weights negligible (expm1(−βU) ≈ −1) → zero storage.
     /// 2. **Scalar** — angular gradient < `gradient_threshold / 10` → 4-byte mean.
-    /// 3. **Mesh (no interpolation)** — gradient < `gradient_threshold` → nearest-vertex lookup.
-    /// 4. **Mesh (interpolated)** — full barycentric interpolation.
+    /// 3. **Nearest-vertex mesh** — gradient < `gradient_threshold`.
+    /// 4. **Interpolated mesh** — all remaining slabs.
     ///
     /// Returns the maximum Boltzmann-weight gradient (1/rad) across all
     /// non-repulsive slabs.
     ///
-    /// Call this after all ω slabs for a given `ri` have been set.
+    /// Call this after setting all ω slabs for `ri`. Finish slices in order
+    /// of increasing `ri`.
     pub fn finish_r_slice(&mut self, ri: usize) -> f64 {
         let level = self.current_level;
         let lvl = &self.levels[level];
