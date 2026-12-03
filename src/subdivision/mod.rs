@@ -87,6 +87,8 @@ impl Subdivision {
 pub(crate) const GPU_LEVEL_LEN: usize = 8;
 /// Fields a scheme's `pack` returns.
 pub(crate) const GPU_LEVEL_FIELDS: usize = GPU_LEVEL_LEN - 1;
+/// Words per geodesic face record: 3 vertex ids, then 3 edge normals.
+pub(crate) const GPU_FACE_LEN: usize = 12;
 pub(crate) const GPU_SCHEME_GEODESIC: u32 = 0;
 pub(crate) const GPU_SCHEME_LATTICE: u32 = 1;
 

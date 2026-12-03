@@ -115,66 +115,6 @@ pub(crate) fn cube_project(v: &[f64; 3]) -> (usize, f64, f64) {
     (face_id, u / d, w / d)
 }
 
-/// Search mesh triangles adjacent to `nearest` for the best-fitting face.
-///
-/// Enumerates all neighbor pairs sharing an edge (actual mesh triangles)
-/// rather than just the two closest neighbors, which would often select
-/// non-adjacent vertices and yield a spurious triangle.
-#[cfg(test)]
-fn search_triangles(
-    nearest: usize,
-    dir: &Vector3,
-    vertices: &[[f64; 3]],
-    neighbors: &[Vec<u16>],
-) -> (Face, [f64; 3]) {
-    let nbrs = &neighbors[nearest];
-    let mut best_face = [0usize; 3];
-    let mut best_bary = [0.0f64; 3];
-    let mut best_min_bary = f64::NEG_INFINITY;
-
-    for (idx_i, &ni) in nbrs.iter().enumerate() {
-        let ni = ni as usize;
-        for &nj in &nbrs[idx_i + 1..] {
-            let nj = nj as usize;
-            if !neighbors[ni].contains(&(nj as u16)) {
-                continue;
-            }
-            let face = [nearest, ni, nj];
-            let bary = projected_barycentric(
-                dir,
-                &vertex_vec3(vertices, face[0]),
-                &vertex_vec3(vertices, face[1]),
-                &vertex_vec3(vertices, face[2]),
-            );
-            let min_b = bary[0].min(bary[1]).min(bary[2]);
-            if min_b > best_min_bary {
-                best_min_bary = min_b;
-                best_face = face;
-                best_bary = bary;
-            }
-        }
-    }
-
-    // Sort face indices so callers get a canonical vertex order (needed for
-    // consistent table indexing). Apply the same permutation to the bary
-    // weights so they stay matched to their vertices — this avoids
-    // recomputing projected_barycentric on the sorted face.
-    let mut order = [0usize, 1, 2];
-    order.sort_unstable_by(|&a, &b| best_face[a].cmp(&best_face[b]));
-    (
-        [
-            best_face[order[0]],
-            best_face[order[1]],
-            best_face[order[2]],
-        ],
-        [
-            best_bary[order[0]],
-            best_bary[order[1]],
-            best_bary[order[2]],
-        ],
-    )
-}
-
 /// Project a 3D point onto a specific cube face, returning `(u, w, d)`.
 ///
 /// `d > 0` means the point is on the front side of the face.
@@ -216,35 +156,103 @@ pub(crate) fn extract_faces(neighbors: &[Vec<u16>]) -> Vec<[usize; 3]> {
     faces
 }
 
-/// Pre-computed face with inlined vertex positions for cache-friendly lookup.
+/// A mesh face with its edge planes, scaled so `dir · n[k]` is the radial
+/// barycentric weight of vertex `k` (before normalizing the three to sum 1).
+/// One dot product per vertex then gives both containment and weights.
 #[derive(Clone, Copy, Debug)]
-struct CachedFace {
-    /// Sorted vertex indices.
-    face: [usize; 3],
-    /// Vertex positions inlined to avoid pointer chase during lookup.
-    v0: [f64; 3],
-    v1: [f64; 3],
-    v2: [f64; 3],
+struct EdgeFace {
+    /// Vertex ids, ascending.
+    face: [u16; 3],
+    /// `n[k] = (v_{k+1} × v_{k+2}) / det[v0 v1 v2]`, so `v_j · n[k] = δ_jk`.
+    n: [[f64; 3]; 3],
+}
+
+impl EdgeFace {
+    fn new(face: [usize; 3], vertices: &[[f64; 3]]) -> Self {
+        let v = face.map(|i| Vector3::from(vertices[i]));
+        let det = v[0].dot(&v[1].cross(&v[2]));
+        let n = [0, 1, 2].map(|k| {
+            let c = v[(k + 1) % 3].cross(&v[(k + 2) % 3]) / det;
+            [c.x, c.y, c.z]
+        });
+        Self {
+            face: face.map(|i| i as u16),
+            n,
+        }
+    }
+
+    /// Unnormalized radial weights; all ≥ 0 iff `dir` lies in the face's cone.
+    #[inline]
+    fn weights(&self, dir: &[f64; 3]) -> [f64; 3] {
+        self.n
+            .map(|n| dir[0].mul_add(n[0], dir[1].mul_add(n[1], dir[2] * n[2])))
+    }
+}
+
+// pack writes 3 ids, then 9 normal components.
+const _: () = assert!(crate::subdivision::GPU_FACE_LEN == 12);
+
+/// Radians. A direction this close to an edge's plane is on it to f64
+/// resolution (~1e-16), so the opposite weight becomes exactly 0:
+/// `boltzmann::combine` skips only zero weights, and a rounding residue on a
+/// deep well would dominate a lookup on a vertex or edge. Judged by angle,
+/// not weight size, so a small genuine weight (which a deep well can also
+/// make dominant) survives. The GPU's ICOTABLE_EDGE_SNAP is the f32 twin.
+const EDGE_SNAP: f64 = 1e-14;
+
+/// Cells are padded by this (in gnomonic units) when binning faces, so
+/// rounding in `cell_index`, f32 on the GPU, never sends a direction to a
+/// cell missing its face.
+const CELL_PAD: f64 = 1e-6;
+
+/// Gnomonic coordinate in `[-1, 1]` to fractional cell index on a `g`-cell
+/// axis: shared by binning and lookup so the two can't disagree.
+#[inline]
+fn cell_coord(x: f64, g: usize) -> f64 {
+    x.mul_add(0.5, 0.5) * g as f64
+}
+
+/// Whether the 2D triangle `t` overlaps the axis-aligned box `[lo, hi]`
+/// (separating-axis test: box axes, then the triangle's edge normals).
+fn triangle_overlaps_box(t: &[[f64; 2]; 3], lo: [f64; 2], hi: [f64; 2]) -> bool {
+    for axis in 0..2 {
+        let min = t[0][axis].min(t[1][axis]).min(t[2][axis]);
+        let max = t[0][axis].max(t[1][axis]).max(t[2][axis]);
+        if max < lo[axis] || min > hi[axis] {
+            return false;
+        }
+    }
+    let corners = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
+    for k in 0..3 {
+        let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+        let normal = [b[1] - a[1], a[0] - b[0]];
+        let side = |p: [f64; 2]| (p[0] - a[0]) * normal[0] + (p[1] - a[1]) * normal[1];
+        // Orient so the triangle's third vertex is on the positive side.
+        let sign = if side(c) < 0.0 { -1.0 } else { 1.0 };
+        if corners.iter().all(|&p| sign * side(p) < 0.0) {
+            return false;
+        }
+    }
+    true
 }
 
 /// O(1) face and vertex lookup via cube-face projected grids.
 ///
-/// Two lookup modes:
-/// - `locate(dir)` — nearest-vertex grid lookup + pre-built per-vertex
-///   face adjacency with [`CachedFace`] (inlined positions, no pointer chase).
-/// - `find_nearest_vertex(dir)` — O(1) vertex lookup via candidate scan.
+/// - `locate(dir)`: each cell lists every mesh face overlapping it, with
+///   edge planes inlined; the first face whose three edge-plane dots are
+///   non-negative contains `dir`, and those dots are its radial weights.
+/// - `find_nearest_vertex(dir)`: candidate-vertex scan in the cell.
 ///
-/// Cache-optimized layout: flat offset-indexed arrays (not Vec-of-Vec) for
-/// contiguity; [`CachedFace`] inlines vertex positions to avoid pointer chases.
+/// Flat offset-indexed arrays (not Vec-of-Vec) keep each cell contiguous.
 #[derive(Clone, Debug)]
 pub(crate) struct FaceGrid {
     grid_size: usize,
     /// `vtx_offsets[i]..vtx_offsets[i+1]` indexes into `vertex_ids`.
     vtx_offsets: Vec<u32>,
     vertex_ids: Vec<u16>,
-    /// Per-vertex face adjacency: `adj_offsets[v]..adj_offsets[v+1]` indexes into `adj_faces`.
-    adj_offsets: Vec<u32>,
-    adj_faces: Vec<CachedFace>,
+    /// `face_offsets[i]..face_offsets[i+1]` indexes into `cell_faces`.
+    face_offsets: Vec<u32>,
+    cell_faces: Vec<EdgeFace>,
     /// Vertex positions for nearest-vertex distance computation.
     vertices: Vec<[f64; 3]>,
 }
@@ -257,29 +265,79 @@ impl FaceGrid {
         let g = grid_size;
         let n_cells = 6 * g * g;
 
-        // Extract faces and build per-vertex adjacency with CachedFace
-        let all_faces = extract_faces(neighbors);
-        let mut vertex_face_lists: Vec<Vec<CachedFace>> = vec![Vec::new(); n];
-        for f in &all_faces {
-            let cf = CachedFace {
-                face: *f,
-                v0: vertices[f[0]],
-                v1: vertices[f[1]],
-                v2: vertices[f[2]],
-            };
-            for &vi in f {
-                vertex_face_lists[vi].push(cf);
+        let faces: Vec<EdgeFace> = extract_faces(neighbors)
+            .into_iter()
+            .map(|f| EdgeFace::new(f, vertices))
+            .collect();
+
+        // Bin faces by their gnomonic image, a straight-edged triangle on
+        // each cube face they lie in front of.
+        let cell_width = 2.0 / g as f64;
+        let mut face_cells: Vec<Vec<u32>> = vec![Vec::new(); n_cells];
+        for (fi, f) in faces.iter().enumerate() {
+            for cube in 0..6 {
+                let projected = f
+                    .face
+                    .map(|vi| cube_face_project(vertices[vi as usize], cube));
+                // The cube face sees the pyramid d ≥ |u|, d ≥ |w|. A face's
+                // cone is its vertices' span, so if all three lie outside one
+                // side plane, so does the whole face.
+                const SIDES: [(usize, f64); 4] = [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)];
+                let beyond = |&(axis, sign): &(usize, f64)| {
+                    let side = |p: &(f64, f64, f64)| p.2 - sign * [p.0, p.1][axis];
+                    projected.iter().all(|p| side(p) < -CELL_PAD)
+                };
+                if SIDES.iter().any(beyond) {
+                    continue;
+                }
+                let cell_range = |lo: f64, hi: f64| {
+                    let first = cell_coord(lo - CELL_PAD, g).floor().max(0.0) as usize;
+                    let end = (cell_coord(hi + CELL_PAD, g).floor() + 1.0).clamp(0.0, g as f64);
+                    first..end as usize
+                };
+                let (ci_range, cj_range, tri) = if projected.iter().all(|p| p.2 > 0.0) {
+                    let tri = projected.map(|(u, w, d)| [u / d, w / d]);
+                    let lo = |a: usize| tri[0][a].min(tri[1][a]).min(tri[2][a]);
+                    let hi = |a: usize| tri[0][a].max(tri[1][a]).max(tri[2][a]);
+                    (
+                        cell_range(lo(0), hi(0)),
+                        cell_range(lo(1), hi(1)),
+                        Some(tri),
+                    )
+                } else if projected.iter().any(|p| p.2 > 0.0) {
+                    // Straddles the cube face's horizon yet near its pyramid
+                    // (only coarse meshes): the image is unbounded, so list
+                    // it everywhere.
+                    (0..g, 0..g, None)
+                } else {
+                    continue;
+                };
+                for ci in ci_range {
+                    for cj in cj_range.clone() {
+                        let overlaps = tri.as_ref().is_none_or(|t| {
+                            let lo = [ci, cj].map(|c| c as f64 * cell_width - 1.0 - CELL_PAD);
+                            let hi = [ci, cj].map(|c| (c + 1) as f64 * cell_width - 1.0 + CELL_PAD);
+                            triangle_overlaps_box(t, lo, hi)
+                        });
+                        if overlaps {
+                            face_cells[cube * g * g + ci * g + cj].push(fi as u32);
+                        }
+                    }
+                }
             }
         }
-
-        // Flatten per-vertex adjacency
-        let mut adj_offsets = Vec::with_capacity(n + 1);
-        let mut adj_faces = Vec::new();
-        for faces in &vertex_face_lists {
-            adj_offsets.push(adj_faces.len() as u32);
-            adj_faces.extend_from_slice(faces);
+        // A closed mesh covers every cell; one that doesn't (a malformed
+        // file) gets every face rather than an empty list `locate` can't use.
+        for cell in face_cells.iter_mut().filter(|c| c.is_empty()) {
+            *cell = (0..faces.len() as u32).collect();
         }
-        adj_offsets.push(adj_faces.len() as u32);
+        let mut face_offsets = Vec::with_capacity(n_cells + 1);
+        let mut cell_faces = Vec::new();
+        for cell in &face_cells {
+            face_offsets.push(cell_faces.len() as u32);
+            cell_faces.extend(cell.iter().map(|&fi| faces[fi as usize]));
+        }
+        face_offsets.push(cell_faces.len() as u32);
 
         // Bin vertices into grid cells with margin-1 overlap
         let mut vtx_cells: Vec<Vec<u16>> = vec![Vec::new(); n_cells];
@@ -321,19 +379,26 @@ impl FaceGrid {
             grid_size,
             vtx_offsets,
             vertex_ids: vertex_ids_flat,
-            adj_offsets,
-            adj_faces,
+            face_offsets,
+            cell_faces,
             vertices: vertices.to_vec(),
         }
     }
 
-    /// Resolve a normalized direction to its grid cell index.
+    /// Resolve a direction (any length) to its grid cell index.
     fn cell_index(&self, dir: &Vector3) -> usize {
         let (face_id, u, w) = cube_project(&[dir.x, dir.y, dir.z]);
         let g = self.grid_size;
-        let ci = ((u.mul_add(0.5, 0.5)) * g as f64).clamp(0.0, g as f64 - 1.0) as usize;
-        let cj = ((w.mul_add(0.5, 0.5)) * g as f64).clamp(0.0, g as f64 - 1.0) as usize;
+        let ci = cell_coord(u, g).clamp(0.0, g as f64 - 1.0) as usize;
+        let cj = cell_coord(w, g).clamp(0.0, g as f64 - 1.0) as usize;
         face_id * g * g + ci * g + cj
+    }
+
+    /// The faces listed for one cell.
+    fn faces_in_cell(&self, cell_idx: usize) -> &[EdgeFace] {
+        let start = self.face_offsets[cell_idx] as usize;
+        let end = self.face_offsets[cell_idx + 1] as usize;
+        &self.cell_faces[start..end]
     }
 
     /// Find the nearest vertex in a grid cell to a normalized direction.
@@ -353,46 +418,47 @@ impl FaceGrid {
             .0
     }
 
-    /// Find the containing face and barycentric coordinates for a direction.
+    /// Containing face (ids ascending) and radial barycentric weights.
     ///
-    /// O(1) grid lookup → nearest vertex → ~5-6 pre-built adjacent faces →
-    /// projected_barycentric → pick best. Replaces nearest-vertex +
-    /// `search_triangles` with pre-built face adjacency (no neighbor-pair
-    /// enumeration or adjacency checks at lookup time).
+    /// Weights are the ray–plane ones, as the lattice's: continuous across
+    /// edges, and independent of `dir`'s length. If rounding puts `dir`
+    /// outside every listed face, the face it is least outside wins.
     pub(crate) fn locate(&self, dir: &Vector3) -> (Face, [f64; 3]) {
-        let dir = dir.normalize();
-        let nearest = self.nearest_in_cell(&dir, self.cell_index(&dir));
-
-        // Search pre-built adjacent faces for best match
-        let face_start = self.adj_offsets[nearest] as usize;
-        let face_end = self.adj_offsets[nearest + 1] as usize;
-
-        let mut best_face = [0usize; 3];
-        let mut best_bary = [0.0f64; 3];
-        let mut best_min_bary = f64::NEG_INFINITY;
-
-        for cf in &self.adj_faces[face_start..face_end] {
-            let bary = projected_barycentric(
-                &dir,
-                &Vector3::from(cf.v0),
-                &Vector3::from(cf.v1),
-                &Vector3::from(cf.v2),
-            );
-            let min_b = bary[0].min(bary[1]).min(bary[2]);
-            if min_b > best_min_bary {
-                best_min_bary = min_b;
-                best_face = cf.face;
-                best_bary = bary;
+        let p = [dir.x, dir.y, dir.z];
+        let faces = self.faces_in_cell(self.cell_index(dir));
+        let (mut best, mut best_d, mut best_m) = (0, [0.0; 3], f64::NEG_INFINITY);
+        for (i, f) in faces.iter().enumerate() {
+            let d = f.weights(&p);
+            let m = d[0].min(d[1]).min(d[2]);
+            if m > best_m {
+                (best, best_d, best_m) = (i, d, m);
+                if m >= 0.0 {
+                    break;
+                }
             }
         }
-
-        (best_face, best_bary)
+        let face = &faces[best];
+        let d: [f64; 3] = std::array::from_fn(|k| {
+            let n = face.n[k];
+            let n2 = n[0].mul_add(n[0], n[1].mul_add(n[1], n[2] * n[2]));
+            let x = best_d[k];
+            // x / |n| is the sine of dir's angle to the opposite edge's plane.
+            if x > 0.0 && x * x > EDGE_SNAP * EDGE_SNAP * n2 * dir.norm_squared() {
+                x
+            } else {
+                0.0
+            }
+        });
+        let inv = 1.0 / (d[0] + d[1] + d[2]);
+        (face.face.map(usize::from), d.map(|x| x * inv))
     }
 
     /// Appends this grid to the GPU buffers (see [`crate::gpu`] for the
     /// layout) and returns the level record: vertex count, grid size, then
-    /// the word offsets of cell starts, cell vertex ids, adjacency starts and
-    /// face vertex triples, and the float offset of the vertex positions.
+    /// the word offsets of cell vertex starts, cell vertex ids, cell face
+    /// starts and face records, and the float offset of the vertex
+    /// positions. A face record is 3 vertex ids then its 3 edge normals as
+    /// f32 bits (12 words).
     pub(crate) fn pack(&self, words: &mut Vec<u32>) -> [u32; crate::subdivision::GPU_LEVEL_FIELDS] {
         let mut append = |values: &mut dyn Iterator<Item = u32>| {
             let offset = words.len() as u32;
@@ -401,9 +467,13 @@ impl FaceGrid {
         };
         let cells = append(&mut self.vtx_offsets.iter().copied());
         let cell_vertices = append(&mut self.vertex_ids.iter().map(|&v| v as u32));
-        let adjacency = append(&mut self.adj_offsets.iter().copied());
-        let faces = append(&mut self.adj_faces.iter().flat_map(|f| f.face.map(|v| v as u32)));
-        // As f32 bits: the locator needs full precision whatever the energies'.
+        let cell_faces = append(&mut self.face_offsets.iter().copied());
+        // Normals as f32 bits: the locator needs full precision whatever the energies'.
+        let faces = append(&mut self.cell_faces.iter().flat_map(|f| {
+            let ids = f.face.map(u32::from);
+            let normals = f.n.as_flattened().iter().map(|&x| (x as f32).to_bits());
+            ids.into_iter().chain(normals)
+        }));
         let positions = append(
             &mut self
                 .vertices
@@ -418,7 +488,7 @@ impl FaceGrid {
             grid,
             cells,
             cell_vertices,
-            adjacency,
+            cell_faces,
             faces,
             positions,
         ]
@@ -433,31 +503,52 @@ impl FaceGrid {
     }
 }
 
-/// Find the mesh face containing `dir` and return barycentric coordinates.
-///
-/// O(V) linear scan reference implementation, kept for test verification.
+/// Every face with the inverse of its vertex matrix, for the reference.
 #[cfg(test)]
-fn reference_locate(
-    dir: &Vector3,
+fn reference_faces(
     vertices: &[[f64; 3]],
     neighbors: &[Vec<u16>],
-) -> (Face, [f64; 3]) {
-    let dir = dir.normalize();
-
-    let nearest = vertices
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (i, (dir - Vector3::from(*v)).norm_squared()))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .expect("vertices must not be empty")
-        .0;
-
-    search_triangles(nearest, &dir, vertices, neighbors)
+) -> Vec<(Face, nalgebra::Matrix3<f64>)> {
+    extract_faces(neighbors)
+        .into_iter()
+        .map(|f| (f, reference_inverse(f, vertices)))
+        .collect()
 }
 
+/// Inverse of face `f`'s vertex matrix (vertices as columns).
 #[cfg(test)]
-fn vertex_vec3(vertices: &[[f64; 3]], i: usize) -> Vector3 {
-    Vector3::from(vertices[i])
+fn reference_inverse(f: Face, vertices: &[[f64; 3]]) -> nalgebra::Matrix3<f64> {
+    let m = nalgebra::Matrix3::from_columns(&f.map(|i| Vector3::from(vertices[i])));
+    m.try_inverse().expect("face is not degenerate")
+}
+
+/// `b` with `Σ b_k v_k = dir`: all ≥ 0 iff the face contains `dir`.
+/// Unnormalized, since a face behind `dir` has all three negative.
+#[cfg(test)]
+fn reference_solve(inverse: &nalgebra::Matrix3<f64>, dir: &Vector3) -> [f64; 3] {
+    let b = inverse * dir;
+    [b.x, b.y, b.z]
+}
+
+/// [`reference_solve`] for one face of the mesh.
+#[cfg(test)]
+fn reference_weights(dir: &Vector3, f: Face, vertices: &[[f64; 3]]) -> [f64; 3] {
+    reference_solve(&reference_inverse(f, vertices), dir)
+}
+
+/// Containing face and radial weights by brute force over every face, with
+/// weights from solving `Σ b_k v_k ∥ dir` directly: an independent check of
+/// [`FaceGrid::locate`]. Ties on an edge go to the face least outside.
+#[cfg(test)]
+fn reference_locate(dir: &Vector3, faces: &[(Face, nalgebra::Matrix3<f64>)]) -> (Face, [f64; 3]) {
+    let min = |w: &[f64; 3]| w[0].min(w[1]).min(w[2]);
+    let (f, b) = faces
+        .iter()
+        .map(|(f, inv)| (*f, reference_solve(inv, dir)))
+        .max_by(|a, b| min(&a.1).total_cmp(&min(&b.1)))
+        .expect("mesh has faces");
+    let sum = b[0] + b[1] + b[2];
+    (f, b.map(|x| x / sum))
 }
 
 /// Extract normalized vertex positions and neighbor lists from an `IcoTable2D`.
@@ -1050,8 +1141,8 @@ pub(crate) fn apply_vertex_permutation<T: Copy>(
 
 /// Projected barycentric coordinates (Ericson, "Real-Time Collision Detection", p141-142).
 ///
-/// Single free function shared by both `Table6DFlat::locate` and
-/// `IcoTable2D::barycentric` to avoid duplicating this algorithm.
+/// Used by `IcoTable2D::barycentric`; flat tables use radial weights
+/// (see `FaceGrid::locate`).
 pub(crate) fn projected_barycentric(
     p: &Vector3,
     a: &Vector3,
@@ -1810,52 +1901,278 @@ mod tests {
         }
     }
 
-    /// Verify that `FaceGrid` produces valid results matching the O(V) reference.
-    #[test]
-    fn face_grid_matches_linear_scan() {
+    /// Builder level, vertices, neighbors and grid of a geodesic mesh.
+    type GeodesicGrid = (usize, Vec<[f64; 3]>, Vec<Vec<u16>>, FaceGrid);
+
+    /// Geodesic meshes at builder levels 0..=5, with their grids.
+    fn geodesic_grids() -> Vec<GeodesicGrid> {
+        // Level 6 trips build_mesh's f32 area debug_assert (a separate issue).
+        (0..=5)
+            .map(|level| {
+                let mesh = crate::subdivision::Subdivision::Geodesic.build_mesh(level);
+                let grid = FaceGrid::new(&mesh.vertices, &mesh.neighbors);
+                (level, mesh.vertices, mesh.neighbors, grid)
+            })
+            .collect()
+    }
+
+    /// Direction with gnomonic coordinates `(u, w)` on cube face `cube`:
+    /// the inverse of `cube_face_project` at `d = 1`.
+    fn cube_face_point(cube: usize, u: f64, w: f64) -> Vector3 {
+        let v = match cube {
+            0 => Vector3::new(1.0, u, w),
+            1 => Vector3::new(-1.0, -u, w),
+            2 => Vector3::new(u, 1.0, w),
+            3 => Vector3::new(-u, -1.0, w),
+            4 => Vector3::new(u, w, 1.0),
+            _ => Vector3::new(-u, w, -1.0),
+        };
+        assert_eq!(cube_face_project([v.x, v.y, v.z], cube), (u, w, 1.0));
+        v
+    }
+
+    /// Directions where locating is hardest: vertices, edge midpoints, face
+    /// centroids, cell corners (which include cube seams and corners), and
+    /// random ones.
+    fn hard_directions(vertices: &[[f64; 3]], neighbors: &[Vec<u16>], g: usize) -> Vec<Vector3> {
         use rand::{rngs::StdRng, Rng, SeedableRng};
-
-        let (_, vertices, neighbors) = make_test_mesh(162);
-        let grid = FaceGrid::new(&vertices, &neighbors);
-        // Seeded for run-to-run reproducibility (was thread_rng, which made the
-        // tight tolerances below intermittently trip on near-boundary directions).
-        let mut rng = StdRng::seed_from_u64(0xFACE_6D);
-
-        for _ in 0..1000 {
-            let dir = loop {
-                let x: f64 = rng.gen_range(-1.0..1.0);
-                let y: f64 = rng.gen_range(-1.0..1.0);
-                let z: f64 = rng.gen_range(-1.0..1.0);
-                let r2 = x * x + y * y + z * z;
-                if r2 > 0.01 && r2 < 1.0 {
-                    break Vector3::new(x, y, z);
-                }
-            };
-            let (face_ref, bary_ref) = reference_locate(&dir, &vertices, &neighbors);
-            let (face_grid, bary_grid) = grid.locate(&dir);
-
-            // Both should produce valid barycentric coordinates
-            let sum_ref: f64 = bary_ref.iter().sum();
-            let sum_grid: f64 = bary_grid.iter().sum();
-            assert!(
-                (sum_ref - 1.0).abs() < 1e-9,
-                "Reference bary sum {sum_ref} != 1"
-            );
-            assert!(
-                (sum_grid - 1.0).abs() < 1e-9,
-                "Grid bary sum {sum_grid} != 1"
-            );
-
-            // If same face, the two barycentric paths should agree closely.
-            if face_ref == face_grid {
-                for k in 0..3 {
-                    assert!(
-                        (bary_ref[k] - bary_grid[k]).abs() < 1e-9,
-                        "Bary mismatch for dir={dir:?}: ref={bary_ref:?}, grid={bary_grid:?}"
-                    );
+        let v = |i: usize| Vector3::from(vertices[i]);
+        let mut dirs: Vec<Vector3> = (0..vertices.len()).map(v).collect();
+        for f in extract_faces(neighbors) {
+            dirs.push(v(f[0]) + v(f[1]) + v(f[2]));
+            for k in 0..3 {
+                dirs.push(v(f[k]) + v(f[(k + 1) % 3]));
+            }
+        }
+        for cube in 0..6 {
+            for i in 0..=g {
+                for j in 0..=g {
+                    let at = |c: usize| -1.0 + 2.0 * c as f64 / g as f64;
+                    dirs.push(cube_face_point(cube, at(i), at(j)));
                 }
             }
-            // Different face is OK at boundaries — both are valid containing faces
+        }
+        let mut rng = StdRng::seed_from_u64(0xFACE6D);
+        dirs.extend((0..10_000).map(|_| Vector3::from_fn(|_, _| rng.gen_range(-1.0..1.0))));
+        dirs.into_iter().map(|d| d.normalize()).collect()
+    }
+
+    /// Invariants: the located face contains `dir` (L1); weights are ≥ 0,
+    /// sum to 1 and match a brute-force solve (L2); where the reference
+    /// picks the same face, the weights agree.
+    #[test]
+    fn face_grid_matches_linear_scan() {
+        for (level, vertices, neighbors, grid) in geodesic_grids() {
+            let faces = reference_faces(&vertices, &neighbors);
+            for dir in hard_directions(&vertices, &neighbors, grid.grid_size) {
+                let (face, bary) = grid.locate(&dir);
+                let ctx = format!("level {level}, dir {dir:?}");
+                assert!(bary.iter().all(|&b| b >= 0.0), "{ctx}: {bary:?}");
+                assert!((bary.iter().sum::<f64>() - 1.0).abs() < 1e-12, "{ctx}");
+                let b = reference_weights(&dir, face, &vertices);
+                let sum = b[0] + b[1] + b[2];
+                assert!(
+                    b.iter().all(|&x| x / sum >= -1e-12),
+                    "{ctx}: outside {face:?}, {b:?}"
+                );
+                for k in 0..3 {
+                    assert!(
+                        (b[k] / sum - bary[k]).abs() < 1e-12,
+                        "{ctx}: {b:?} vs {bary:?}"
+                    );
+                }
+                // Brute force is O(F) per direction; the containment check
+                // above already covers every level.
+                if level > 3 {
+                    continue;
+                }
+                let (ref_face, ref_bary) = reference_locate(&dir, &faces);
+                if ref_face == face {
+                    for k in 0..3 {
+                        assert!((ref_bary[k] - bary[k]).abs() < 1e-12, "{ctx}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Invariant (L2): on a vertex, that vertex takes all the weight.
+    #[test]
+    fn locate_on_vertex_weights_that_vertex() {
+        for (level, vertices, _, grid) in geodesic_grids() {
+            for (i, v) in vertices.iter().enumerate() {
+                let (face, bary) = grid.locate(&Vector3::from(*v));
+                let k = face.iter().position(|&f| f == i);
+                let k = k.unwrap_or_else(|| panic!("level {level}: {i} not in {face:?}"));
+                assert!(
+                    (bary[k] - 1.0).abs() < 1e-12,
+                    "level {level}, vertex {i}: {bary:?}"
+                );
+            }
+        }
+    }
+
+    /// On a vertex the other two weights must be exactly 0, not ~1e-17, and
+    /// on an edge the opposite vertex's: `boltzmann::combine` drops only
+    /// `w > 0`, so a tiny positive weight on a deep well dominates the
+    /// Boltzmann average.
+    #[test]
+    fn locate_on_vertex_gives_exact_zero_elsewhere() {
+        let mut bad = Vec::new();
+        for (level, vertices, neighbors, grid) in geodesic_grids() {
+            let v = |i: usize| Vector3::from(vertices[i]);
+            for (i, nbrs) in neighbors.iter().enumerate() {
+                let (face, bary) = grid.locate(&v(i));
+                for k in 0..3 {
+                    if face[k] != i && bary[k] != 0.0 {
+                        bad.push((level, i, bary[k]));
+                    }
+                }
+                for &j in nbrs {
+                    let (face, bary) = grid.locate(&(v(i) + v(j as usize)));
+                    for k in 0..3 {
+                        if face[k] != i && face[k] != j as usize && bary[k] != 0.0 {
+                            bad.push((level, i, bary[k]));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} nonzero, e.g. {:?}",
+            bad.len(),
+            &bad[..bad.len().min(3)]
+        );
+    }
+
+    /// L1/L2/L4 at level 6, which the debug-built suite skips.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn geodesic_level6_locate_invariants() {
+        let mesh = crate::subdivision::Subdivision::Geodesic.build_mesh(6);
+        let (vertices, neighbors) = (mesh.vertices, mesh.neighbors);
+        let grid = FaceGrid::new(&vertices, &neighbors);
+        let n_cells = grid.face_offsets.len() - 1;
+        let longest = (0..n_cells).map(|c| grid.faces_in_cell(c).len()).max();
+        assert!(longest <= Some(16), "{longest:?}");
+        for dir in hard_directions(&vertices, &neighbors, grid.grid_size) {
+            let (face, bary) = grid.locate(&dir);
+            assert!(face[0] < face[1] && face[1] < face[2]);
+            assert!(bary.iter().all(|&b| b >= 0.0));
+            assert!((bary.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+            let b = reference_weights(&dir, face, &vertices);
+            let sum = b[0] + b[1] + b[2];
+            assert!(
+                b.iter().all(|&x| x / sum >= -1e-12),
+                "{dir:?} outside {face:?}: {b:?}"
+            );
+        }
+    }
+
+    /// Invariant (L3): face ids ascend and each weight stays with its vertex,
+    /// so `Σ b_k v_k` points along `dir`.
+    #[test]
+    fn faces_sorted_and_weights_follow() {
+        for (level, vertices, neighbors, grid) in geodesic_grids() {
+            for dir in hard_directions(&vertices, &neighbors, grid.grid_size) {
+                let (face, bary) = grid.locate(&dir);
+                assert!(
+                    face[0] < face[1] && face[1] < face[2],
+                    "level {level}: {face:?}"
+                );
+                let p: Vector3 = (0..3)
+                    .map(|k| Vector3::from(vertices[face[k]]) * bary[k])
+                    .sum();
+                assert!(
+                    p.normalize().cross(&dir).norm() < 1e-12,
+                    "level {level}, {dir:?}"
+                );
+                assert!(p.dot(&dir) > 0.0);
+            }
+        }
+    }
+
+    /// Invariant (L4): a cell lists every face containing any point of the
+    /// cell, its border included. Sampled densely across every cell, up to
+    /// level 3 (O(cells × F)); `face_grid_matches_linear_scan`'s containment
+    /// check catches a missing face at every level.
+    #[test]
+    fn every_cell_lists_all_overlapping_faces() {
+        const SAMPLES: usize = 6;
+        for (level, vertices, neighbors, grid) in geodesic_grids().into_iter().take(4) {
+            let faces = reference_faces(&vertices, &neighbors);
+            let g = grid.grid_size;
+            for cube in 0..6 {
+                for ci in 0..g {
+                    for cj in 0..g {
+                        let cell = cube * g * g + ci * g + cj;
+                        let listed: Vec<Face> = grid
+                            .faces_in_cell(cell)
+                            .iter()
+                            .map(|f| f.face.map(usize::from))
+                            .collect();
+                        for si in 0..=SAMPLES {
+                            for sj in 0..=SAMPLES {
+                                let at = |c: usize, s: usize| {
+                                    -1.0 + 2.0 * (c as f64 + s as f64 / SAMPLES as f64) / g as f64
+                                };
+                                let dir = cube_face_point(cube, at(ci, si), at(cj, sj));
+                                for (f, inv) in &faces {
+                                    let b = reference_solve(inv, &dir);
+                                    if b.iter().all(|&x| x >= -1e-12) {
+                                        assert!(
+                                            listed.contains(f),
+                                            "level {level}, cell {cell}: {f:?} missing at {dir:?}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cell lists stay short at every level: `locate`'s cost is their
+    /// length, so a face listed far from its cells is a slowdown no
+    /// correctness test sees.
+    #[test]
+    fn cells_list_few_faces() {
+        for (level, _, _, grid) in geodesic_grids() {
+            let n_cells = grid.face_offsets.len() - 1;
+            let longest = (0..n_cells).map(|c| grid.faces_in_cell(c).len()).max();
+            assert!(longest <= Some(16), "level {level}: {longest:?}");
+        }
+    }
+
+    /// Radial weights are why geodesic matches lattice: an interpolated value
+    /// is continuous across every edge, whichever face each side picks.
+    #[test]
+    fn weights_continuous_across_edges() {
+        let f = |v: &Vector3| 3.0 * v.x - 2.0 * v.y * v.z + v.z * v.z;
+        for (level, vertices, neighbors, grid) in geodesic_grids() {
+            let v = |i: usize| Vector3::from(vertices[i]);
+            let value = |dir: &Vector3| {
+                let (face, bary) = grid.locate(dir);
+                (0..3).map(|k| bary[k] * f(&v(face[k]))).sum::<f64>()
+            };
+            for (i, nbrs) in neighbors.iter().enumerate() {
+                for &j in nbrs {
+                    let (a, b) = (v(i), v(j as usize));
+                    let across = a.cross(&b).normalize();
+                    for t in [0.1, 0.37, 0.5, 0.81] {
+                        let on = a.lerp(&b, t).normalize();
+                        let lo = value(&(on - across * 1e-12));
+                        let hi = value(&(on + across * 1e-12));
+                        assert!(
+                            (lo - hi).abs() < 1e-9,
+                            "level {level}, edge {i}-{j}: {lo} vs {hi}"
+                        );
+                    }
+                }
+            }
         }
     }
 
