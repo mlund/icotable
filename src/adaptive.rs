@@ -139,17 +139,20 @@ impl MeshLevel {
             self.n_vertices
         );
         let mut record = self.grid().pack(words);
-        // The lattice locator needs no positions, but HalfTurn's transport
-        // does. Packed for every table: 3 words a vertex, small beside slabs.
-        if self.subdivision == Subdivision::Lattice {
-            record[GPU_LEVEL_LEN - 1] = words.len() as u32;
-            words.extend(
-                self.vertices
-                    .iter()
-                    .flatten()
-                    .map(|&x| (x as f32).to_bits()),
-            );
-        }
+        // HalfTurn's transport reads each vertex's position, then its frame
+        // axis, 3 words a vertex each: axes rounded once from f64 carry
+        // less ω noise than the shader's f32 frames. Packed for every table.
+        record[GPU_LEVEL_LEN - 1] = words.len() as u32;
+        let axes = crate::orient::vertex_axes(&self.vertices);
+        let axes = axes.iter().map(|x| [x.x, x.y, x.z]);
+        words.extend(
+            self.vertices
+                .iter()
+                .copied()
+                .chain(axes)
+                .flatten()
+                .map(|x| (x as f32).to_bits()),
+        );
         Ok(record)
     }
 
@@ -487,6 +490,21 @@ impl<T: num_traits::Float + Into<f64>> Table6DAdaptive<T> {
             .unwrap_or(0)
     }
 
+    /// The meshes HalfTurn's transport locates on: the table's own, or for a
+    /// table with none (every slab scalar or a wall) a fixed level-0 mesh.
+    /// Its slabs never read vertices, but ω must still be read in vertex
+    /// frames, or a scalar varying with ω jumps at the frame pole. The GPU
+    /// packs the same.
+    pub(crate) fn transport_levels(&self) -> &[MeshLevel] {
+        static FALLBACK: std::sync::LazyLock<[MeshLevel; 1]> =
+            std::sync::LazyLock::new(|| [MeshLevel::new(0)]);
+        if self.levels.is_empty() {
+            &*FALLBACK
+        } else {
+            &self.levels
+        }
+    }
+
     fn is_half_turn(&self) -> bool {
         self.metadata
             .as_ref()
@@ -508,15 +526,9 @@ impl<T: num_traits::Float + Into<f64>> Table6DAdaptive<T> {
             return Interpolated::exact(0.0);
         };
         let ri = slab_idx / self.n_omega;
-        // A table may hold no mesh at all, if every slab is scalar or a wall.
-        let level = self.levels.get(self.slice_level(ri) as usize);
-        let n_v = level.map_or(0, |lvl| lvl.n_vertices);
-        let stencil = |dir: &Vector3| {
-            level.map_or_else(
-                || crate::transport::Stencil::point(dir),
-                |lvl| lvl.stencil(dir),
-            )
-        };
+        let lvl = &self.transport_levels()[self.slice_level(ri) as usize];
+        let n_v = lvl.n_vertices;
+        let stencil = |dir: &Vector3| lvl.stencil(dir);
         let value = |oi: usize, va: usize, vb: usize| {
             let slab = slab_idx + oi;
             match &self.slab_res[slab] {

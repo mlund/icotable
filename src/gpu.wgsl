@@ -59,6 +59,11 @@ fn icotable_vertex(lv: IcotableLevel, i: u32) -> vec3<f32> {
     return bitcast<vec3<f32>>(vec3<u32>(icotable_word(at), icotable_word(at + 1u), icotable_word(at + 2u)));
 }
 
+/// Vertex `i`'s HalfTurn frame axis F(v)x̂, packed after the positions.
+fn icotable_vertex_axis(lv: IcotableLevel, i: u32) -> vec3<f32> {
+    return icotable_vertex(lv, lv.n_vertices + i);
+}
+
 /// Cube face and in-face (u, w) of a direction, as flat.rs cube_project.
 fn icotable_cube_cell(lv: IcotableLevel, v: vec3<f32>) -> u32 {
     let a = abs(v);
@@ -316,12 +321,10 @@ fn icotable_carry_tangent(s: vec3<f32>, d: vec3<f32>, e: vec3<f32>) -> vec3<f32>
 fn icotable_transported_omegas(
     lv: IcotableLevel, fa: IcotableFace, fb: IcotableFace, q: vec4<f32>, a: vec3<f32>, b: vec3<f32>,
 ) -> array<f32, 9> {
-    // Frames computed here rather than packed per vertex: no faster on Metal.
-    let x_axis = vec3<f32>(1.0, 0.0, 0.0);
     var y: array<vec3<f32>, 3>;
     for (var j = 0u; j < 3u; j++) {
         let w = icotable_vertex(lv, fb.vertices[j]);
-        y[j] = icotable_carry_tangent(w, b, icotable_rotate(icotable_frame(w), x_axis));
+        y[j] = icotable_carry_tangent(w, b, icotable_vertex_axis(lv, fb.vertices[j]));
     }
     let v = icotable_rotate(q, y[0]);
     var delta: vec3<f32>;
@@ -331,7 +334,7 @@ fn icotable_transported_omegas(
     var omegas: array<f32, 9>;
     for (var i = 0u; i < 3u; i++) {
         let u = icotable_vertex(lv, fa.vertices[i]);
-        let x = icotable_carry_tangent(u, a, icotable_rotate(icotable_frame(u), x_axis));
+        let x = icotable_carry_tangent(u, a, icotable_vertex_axis(lv, fa.vertices[i]));
         let phase = atan2(dot(a, cross(x, v)), dot(x, v));
         for (var j = 0u; j < 3u; j++) { omegas[i * 3u + j] = phase - delta[j]; }
     }
@@ -347,19 +350,29 @@ fn icotable_slab_value(slab: u32, n_v: u32, a: u32, b: u32) -> f32 {
     return icotable_mesh_value(icotable_word(at + 1u), n_v, a, b);
 }
 
-struct IcotableBracket { lo: u32, hi: u32, t: f32 }
+struct IcotableBracket { lo: u32, hi: u32, w_lo: f32, w_hi: f32 }
 
-/// The ω bins either side of `x`, within one turn of zero, and the upper
-/// one's weight, as transport.rs
-/// omega_bracket: the seam's gap is its own, and no snap onto a bin.
+/// The ω bins either side of `x`, within one turn of zero, and their weights,
+/// as transport.rs omega_bracket: the seam's gap is its own, each weight from
+/// its own distance, and below the seam from −x, as 2π + x rounds a small x
+/// away.
 fn icotable_omega_bracket(x: f32, step: f32, inv_step: f32, n_omega: u32) -> IcotableBracket {
+    let seam_start = f32(n_omega - 1u) * step;
+    let seam_gap = ICOTABLE_TAU - seam_start;
+    if x < 0.0 && -x <= seam_gap {
+        return IcotableBracket(n_omega - 1u, 0u, clamp(-x / seam_gap, 0.0, 1.0), clamp((seam_gap + x) / seam_gap, 0.0, 1.0));
+    }
     // Within one turn of zero: one add or subtract wraps it.
     let wrapped = select(select(x, x - ICOTABLE_TAU, x >= ICOTABLE_TAU), x + ICOTABLE_TAU, x < 0.0);
     let lo = min(u32(wrapped * inv_step), n_omega - 1u);
     let start = f32(lo) * step;
-    let last = lo + 1u == n_omega;
-    let t = select((wrapped - start) * inv_step, (wrapped - start) / (ICOTABLE_TAU - start), last);
-    return IcotableBracket(lo, (lo + 1u) % n_omega, clamp(t, 0.0, 1.0));
+    var w_lo = (start + step - wrapped) * inv_step;
+    var w_hi = (wrapped - start) * inv_step;
+    if lo + 1u == n_omega {
+        w_lo = (ICOTABLE_TAU - wrapped) / seam_gap;
+        w_hi = (wrapped - start) / seam_gap;
+    }
+    return IcotableBracket(lo, (lo + 1u) % n_omega, clamp(w_lo, 0.0, 1.0), clamp(w_hi, 0.0, 1.0));
 }
 
 /// A running Boltzmann sum: Σ w·e^{−β(u − u_min)} over the samples so far,
@@ -396,15 +409,6 @@ fn icotable_lookup_half_turn(r: f32, q: vec4<f32>, dir_a: vec3<f32>, dir_b: vec3
     let base = ri * n_omega;
     let level = icotable_word(icotable_word(ICOTABLE_H_SLICE_LEVELS) + ri);
     var acc = IcotableSum(ICOTABLE_REPULSIVE, 0.0);
-    if level == ICOTABLE_NO_LEVEL {
-        // No mesh: slabs don't vary with direction; ω in a's own frame.
-        let s = icotable_qmul(icotable_qmul(icotable_qconj(icotable_frame(dir_a)), q), icotable_frame(dir_b));
-        let x = icotable_rotate(s, vec3<f32>(1.0, 0.0, 0.0));
-        let br = icotable_omega_bracket(atan2(x.y, x.x), step, inv_step, n_omega);
-        acc = icotable_add(acc, 1.0 - br.t, icotable_slab_value(base + br.lo, 0u, 0u, 0u), beta);
-        acc = icotable_add(acc, br.t, icotable_slab_value(base + br.hi, 0u, 0u, 0u), beta);
-        return icotable_finish(acc, beta);
-    }
     let lv = icotable_level(level);
     let fa = icotable_face(lv, dir_a);
     let fb = icotable_face(lv, dir_b);
@@ -416,8 +420,8 @@ fn icotable_lookup_half_turn(r: f32, q: vec4<f32>, dir_a: vec3<f32>, dir_b: vec3
                 let br = icotable_omega_bracket(omegas[i * 3u + j], step, inv_step, n_omega);
                 let va = fa.vertices[i];
                 let vb = fb.vertices[j];
-                acc = icotable_add(acc, w * (1.0 - br.t), icotable_slab_value(base + br.lo, lv.n_vertices, va, vb), beta);
-                acc = icotable_add(acc, w * br.t, icotable_slab_value(base + br.hi, lv.n_vertices, va, vb), beta);
+                acc = icotable_add(acc, w * br.w_lo, icotable_slab_value(base + br.lo, lv.n_vertices, va, vb), beta);
+                acc = icotable_add(acc, w * br.w_hi, icotable_slab_value(base + br.hi, lv.n_vertices, va, vb), beta);
             }
         }
     }
