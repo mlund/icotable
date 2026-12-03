@@ -1904,10 +1904,9 @@ mod tests {
     /// Builder level, vertices, neighbors and grid of a geodesic mesh.
     type GeodesicGrid = (usize, Vec<[f64; 3]>, Vec<Vec<u16>>, FaceGrid);
 
-    /// Geodesic meshes at builder levels 0..=5, with their grids.
+    /// Geodesic meshes at builder levels 0..=6, with their grids.
     fn geodesic_grids() -> Vec<GeodesicGrid> {
-        // Level 6 trips build_mesh's f32 area debug_assert (a separate issue).
-        (0..=5)
+        (0..=6)
             .map(|level| {
                 let mesh = crate::subdivision::Subdivision::Geodesic.build_mesh(level);
                 let grid = FaceGrid::new(&mesh.vertices, &mesh.neighbors);
@@ -2044,30 +2043,6 @@ mod tests {
             bad.len(),
             &bad[..bad.len().min(3)]
         );
-    }
-
-    /// L1/L2/L4 at level 6, which the debug-built suite skips.
-    #[cfg(not(debug_assertions))]
-    #[test]
-    fn geodesic_level6_locate_invariants() {
-        let mesh = crate::subdivision::Subdivision::Geodesic.build_mesh(6);
-        let (vertices, neighbors) = (mesh.vertices, mesh.neighbors);
-        let grid = FaceGrid::new(&vertices, &neighbors);
-        let n_cells = grid.face_offsets.len() - 1;
-        let longest = (0..n_cells).map(|c| grid.faces_in_cell(c).len()).max();
-        assert!(longest <= Some(16), "{longest:?}");
-        for dir in hard_directions(&vertices, &neighbors, grid.grid_size) {
-            let (face, bary) = grid.locate(&dir);
-            assert!(face[0] < face[1] && face[1] < face[2]);
-            assert!(bary.iter().all(|&b| b >= 0.0));
-            assert!((bary.iter().sum::<f64>() - 1.0).abs() < 1e-12);
-            let b = reference_weights(&dir, face, &vertices);
-            let sum = b[0] + b[1] + b[2];
-            assert!(
-                b.iter().all(|&x| x / sum >= -1e-12),
-                "{dir:?} outside {face:?}: {b:?}"
-            );
-        }
     }
 
     /// Invariant (L3): face ids ascend and each weight stays with its vertex,
