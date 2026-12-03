@@ -36,6 +36,7 @@ mod spherical;
 pub mod subdivision;
 /// Periodic, equidistant padded tables.
 pub mod table;
+mod transport;
 mod vertex;
 
 // Public API

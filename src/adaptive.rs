@@ -59,6 +59,9 @@ pub struct MeshLevel {
     /// Lazy direction→cell locator, rebuilt per `subdivision`.
     #[serde(skip, default)]
     locator: OnceLock<Locator>,
+    /// Lazy HalfTurn frame axes per vertex, for transported lookups.
+    #[serde(skip, default)]
+    axes: OnceLock<Vec<Vector3>>,
 }
 
 impl MeshLevel {
@@ -100,7 +103,16 @@ impl MeshLevel {
             neighbors,
             subdivision,
             locator: OnceLock::new(),
+            axes: OnceLock::new(),
         }
+    }
+
+    /// `dir`'s located face with its vertices' positions and HalfTurn axes.
+    pub(crate) fn stencil(&self, dir: &Vector3) -> crate::transport::Stencil {
+        let axes = self
+            .axes
+            .get_or_init(|| crate::orient::vertex_axes(&self.vertices));
+        crate::transport::Stencil::new(self.locate(dir), &self.vertices, axes)
     }
 
     /// Get or lazily build the scheme's locator.
@@ -126,7 +138,19 @@ impl MeshLevel {
             self.subdivision,
             self.n_vertices
         );
-        Ok(self.grid().pack(words))
+        let mut record = self.grid().pack(words);
+        // The lattice locator needs no positions, but HalfTurn's transport
+        // does. Packed for every table: 3 words a vertex, small beside slabs.
+        if self.subdivision == Subdivision::Lattice {
+            record[GPU_LEVEL_LEN - 1] = words.len() as u32;
+            words.extend(
+                self.vertices
+                    .iter()
+                    .flatten()
+                    .map(|&x| (x as f32).to_bits()),
+            );
+        }
+        Ok(record)
     }
 
     /// Find the containing face and barycentric coordinates for a direction.
@@ -300,6 +324,19 @@ impl<T: num_traits::Float + Serialize + serde::de::DeserializeOwned> Table6DAdap
         if !half_turn {
             return Ok(());
         }
+        // The transported stencil reads every ω bin of an R slice at the
+        // same vertices, so a slice's mesh slabs must share their level.
+        for slice in self.slab_res.chunks(self.n_omega.max(1)) {
+            let mut levels = slice.iter().filter_map(|res| match res {
+                SlabResolution::Mesh { level, .. } => Some(*level),
+                _ => None,
+            });
+            let first = levels.next();
+            ensure!(
+                levels.all(|l| Some(l) == first),
+                "HalfTurn R slice mixes mesh levels"
+            );
+        }
         for (res, &offset) in self.slab_res.iter().zip(&self.slab_offsets) {
             if let SlabResolution::Mesh { level, .. } = res {
                 let n = self
@@ -437,6 +474,69 @@ impl<T: num_traits::Float + Into<f64>> Table6DAdaptive<T> {
         Some((energies, level))
     }
 
+    /// Mesh level of R slice `ri`, 0 without a mesh slab: a HalfTurn table's
+    /// slabs in a slice share it (see `check_exchange_symmetry`). Read from
+    /// `slab_res` each time, as its fields are public. Usually the first slab.
+    pub(crate) fn slice_level(&self, ri: usize) -> u8 {
+        self.slab_res[ri * self.n_omega..(ri + 1) * self.n_omega]
+            .iter()
+            .find_map(|res| match res {
+                SlabResolution::Mesh { level, .. } => Some(*level),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
+    fn is_half_turn(&self) -> bool {
+        self.metadata
+            .as_ref()
+            .is_some_and(|m| m.point_group.twist() == crate::Twist::HalfTurn)
+    }
+
+    /// HalfTurn lookup: the pose transported to each vertex pair of the R
+    /// slice's mesh, interpolated between ω bins (see [`crate::transport`]).
+    /// Every slab kind joins in, nearest-vertex ones at their vertices.
+    fn transported(
+        &self,
+        r: f64,
+        q: &crate::UnitQuaternion,
+        dir_a: &Vector3,
+        dir_b: &Vector3,
+        beta: Option<f64>,
+    ) -> Interpolated {
+        let Some(slab_idx) = self.resolve_slab_idx(r, 0.0) else {
+            return Interpolated::exact(0.0);
+        };
+        let ri = slab_idx / self.n_omega;
+        // A table may hold no mesh at all, if every slab is scalar or a wall.
+        let level = self.levels.get(self.slice_level(ri) as usize);
+        let n_v = level.map_or(0, |lvl| lvl.n_vertices);
+        let stencil = |dir: &Vector3| {
+            level.map_or_else(
+                || crate::transport::Stencil::point(dir),
+                |lvl| lvl.stencil(dir),
+            )
+        };
+        let value = |oi: usize, va: usize, vb: usize| {
+            let slab = slab_idx + oi;
+            match &self.slab_res[slab] {
+                SlabResolution::Repulsive => f64::INFINITY,
+                SlabResolution::Scalar(v) => *v as f64,
+                SlabResolution::Mesh { .. } => {
+                    self.data[self.slab_offsets[slab] as usize + va * n_v + vb].into()
+                }
+            }
+        };
+        crate::transport::lookup(
+            q,
+            (dir_a, &stencil(dir_a)),
+            (dir_b, &stencil(dir_b)),
+            (self.omega_step, self.n_omega),
+            value,
+            beta,
+        )
+    }
+
     /// Resolve R/ω to a slab index, or `None` if out of range.
     fn resolve_slab_idx(&self, r: f64, omega: f64) -> Option<usize> {
         if r < self.rmin || r > self.rmax {
@@ -497,6 +597,21 @@ impl<T: num_traits::Float + Into<f64>> Table6DAdaptive<T> {
 
     /// Lookup value by nearest R/ω bin with adaptive angular resolution.
     pub(crate) fn lookup(&self, r: f64, omega: f64, dir_a: &Vector3, dir_b: &Vector3) -> f64 {
+        if self.is_half_turn() {
+            return self
+                .transported(
+                    r,
+                    &crate::orient::half_turn_relative(
+                        omega,
+                        &dir_a.normalize(),
+                        &dir_b.normalize(),
+                    ),
+                    dir_a,
+                    dir_b,
+                    None,
+                )
+                .energy;
+        }
         let Some(slab_idx) = self.resolve_slab_idx(r, omega) else {
             return 0.0;
         };
@@ -534,6 +649,15 @@ impl<T: num_traits::Float + Into<f64>> Table6DAdaptive<T> {
         beta: f64,
     ) -> Interpolated {
         debug_assert!(beta > 0.0, "beta must be positive, got {beta}");
+        if self.is_half_turn() {
+            return self.transported(
+                r,
+                &crate::orient::half_turn_relative(omega, &dir_a.normalize(), &dir_b.normalize()),
+                dir_a,
+                dir_b,
+                Some(beta),
+            );
+        }
         let Some(slab_idx) = self.resolve_slab_idx(r, omega) else {
             return Interpolated::exact(0.0);
         };
@@ -568,6 +692,18 @@ impl<T: num_traits::Float> crate::lookup::TabulatedInteraction for Table6DAdapti
 }
 
 impl<T: num_traits::Float + Into<f64>> crate::lookup::Lookup6D for Table6DAdaptive<T> {
+    fn interpolate_relative(
+        &self,
+        r: f64,
+        q: &crate::UnitQuaternion,
+        dir_a: &Vector3,
+        dir_b: &Vector3,
+        beta: Option<f64>,
+    ) -> Interpolated {
+        debug_assert!(self.is_half_turn(), "a HalfTurn table's lookup");
+        self.transported(r, q, dir_a, dir_b, beta)
+    }
+
     fn interpolate(
         &self,
         r: f64,

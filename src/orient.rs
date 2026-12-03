@@ -86,16 +86,15 @@ impl Twist {
     }
 }
 
-/// HalfTurn coordinates of a pair with its bodies in a canonical order: the
+/// A pair as (r, Q_a⁻¹Q_b, a, b), the bodies in a canonical order: the
 /// lexicographically smaller body-frame direction to the partner first, then
 /// the smaller quaternion. Negating the separation is exact, so both orders
-/// of a query reach `half_turn_coords` with the same bits, and on a symmetric
-/// table give the same energy.
+/// of a query give the same bits, and on a symmetric table the same energy.
 pub(crate) fn canonical_half_turn(
     separation: &Vector3,
     q_a: &UnitQuaternion,
     q_b: &UnitQuaternion,
-) -> (f64, f64, Vector3, Vector3) {
+) -> (f64, UnitQuaternion, Vector3, Vector3) {
     let d_a = q_a.inverse_transform_vector(separation);
     let d_b = q_b.inverse_transform_vector(&-separation);
     let key = |d: &Vector3, q: &UnitQuaternion| {
@@ -113,7 +112,14 @@ pub(crate) fn canonical_half_turn(
     } else {
         ((d_a, q_a), (d_b, q_b))
     };
-    half_turn_coords(separation.norm(), d1, d2, q1, q2)
+    // The relative orientation itself, not ω: a transported lookup needs no
+    // frame at the query directions.
+    let r = separation.norm();
+    if r < 1e-15 {
+        // As half_turn_coords: any directions, rather than NaN.
+        return (0.0, UnitQuaternion::identity(), Z, Z);
+    }
+    (r, q1.inverse() * q2, d1 / r, d2 / r)
 }
 
 /// (r, ω, a, b) from the bodies' unnormalized directions to each other.
@@ -143,12 +149,10 @@ fn half_turn(omega: f64) -> UnitQuaternion {
 }
 
 /// Where F(d) takes +z. Its antipode is F's pole, where any frame field on a
-/// sphere must jump. Near it F twists like 1/|d + p|, so vertices about a
-/// mesh spacing around the pole store ω in frames far apart, and stencils
-/// there interpolate across them. A generic direction at least keeps the
-/// pole off every vertex (the lattice has ±z as vertices). Unit length.
-/// The GPU's f32 frame turns by about 6e-8/|d + p| rad, so within ~1e-5 rad
-/// of the pole its ω may fall in a neighbouring bin to the CPU's.
+/// sphere must jump; near it F twists like 1/|d + p|. Lookups carry the pose
+/// to each stencil vertex ([`half_turn_transported_omegas`]), so only the
+/// vertices' frames matter, and a generic direction keeps the pole off every
+/// vertex (the lattice has ±z as vertices). Unit length.
 pub(crate) const FRAME_AXIS: [f64; 3] = [
     0.325_440_263_453_168_5,
     -0.597_942_632_187_536,
@@ -219,6 +223,57 @@ fn frame(d: &Vector3) -> UnitQuaternion {
         UnitQuaternion::new_normalize(Quaternion::new(w, axis.x, axis.y, axis.z))
     };
     arc * to_p
+}
+
+/// HalfTurn's relative orientation Q = Q_a⁻¹ Q_b of table coordinates.
+pub(crate) fn half_turn_relative(omega: f64, a: &Vector3, b: &Vector3) -> UnitQuaternion {
+    frame(a) * half_turn(omega) * frame(b).inverse()
+}
+
+/// HalfTurn's ω of relative orientation `q` with unit directions (a, b):
+/// the inverse of [`half_turn_relative`].
+pub(crate) fn half_turn_omega(q: &UnitQuaternion, a: &Vector3, b: &Vector3) -> f64 {
+    let x = (frame(a).inverse() * q * frame(b)).transform_vector(&Vector3::x());
+    x.y.atan2(x.x).rem_euclid(std::f64::consts::TAU)
+}
+
+/// HalfTurn's frame x-axis F(v)x̂ at each mesh vertex, fixed per mesh, for
+/// [`half_turn_transported_omegas`].
+pub(crate) fn vertex_axes(vertices: &[[f64; 3]]) -> Vec<Vector3> {
+    vertices
+        .iter()
+        .map(|&v| frame(&Vector3::from(v)) * Vector3::x())
+        .collect()
+}
+
+/// Tangent `e` at unit `s` carried along the shortest arc to unit `d`.
+/// Stencil vertices lie within a face of `d`, so the arc is never near π.
+fn carry_tangent(s: &Vector3, d: &Vector3, e: &Vector3) -> Vector3 {
+    e - (s + d) * (e.dot(d) / (1.0 + s.dot(d)))
+}
+
+/// HalfTurn's ω at each stencil vertex pair: the relative orientation `q`
+/// carried from (a, b) to the pair along the shortest arcs and read in the
+/// vertices' own frames. No frame at a or b enters, so the frame field's jump
+/// at −p never reaches the lookup. Angles are measured back at a and b
+/// instead, which transport preserves: ωᵢ₀ between vertex i's carried axis
+/// and Q's image of B's first, and ωᵢⱼ = ωᵢ₀ − δⱼ, as Q reverses the sense
+/// of angles about b (it takes b to −a). `xa`, `xb` are the vertices' axes
+/// ([`vertex_axes`]). gpu.wgsl mirrors this.
+pub(crate) fn half_turn_transported_omegas(
+    q: &UnitQuaternion,
+    (a, va, xa): (&Vector3, &[Vector3; 3], &[Vector3; 3]),
+    (b, vb, xb): (&Vector3, &[Vector3; 3], &[Vector3; 3]),
+) -> [[f64; 3]; 3] {
+    let (a, b) = (a.normalize(), b.normalize());
+    let y: [Vector3; 3] = std::array::from_fn(|j| carry_tangent(&vb[j], &b, &xb[j]));
+    let v = q * y[0];
+    let phase = [0, 1, 2].map(|i| {
+        let x = carry_tangent(&va[i], &a, &xa[i]);
+        a.dot(&x.cross(&v)).atan2(x.dot(&v))
+    });
+    let delta = [0, 1, 2].map(|j| b.dot(&y[0].cross(&y[j])).atan2(y[0].dot(&y[j])));
+    std::array::from_fn(|i| std::array::from_fn(|j| phase[i] - delta[j]))
 }
 
 /// Forward: 6D point → (quaternion_a, quaternion_b, separation vector).
@@ -440,6 +495,20 @@ mod tests {
     #[test]
     fn frame_axis_is_unit() {
         assert_relative_eq!(Vector3::from(FRAME_AXIS).norm(), 1.0, epsilon = 1e-15);
+    }
+
+    /// Coincident bodies (a table with rmin 0) get finite coordinates, not NaN.
+    #[test]
+    fn canonical_half_turn_at_zero_separation_is_finite() {
+        let q = UnitQuaternion::from_euler_angles(0.3, -1.1, 2.0);
+        let (r, rel, a, b) = canonical_half_turn(&Vector3::zeros(), &q, &q);
+        assert_eq!(r, 0.0);
+        assert!(rel
+            .coords
+            .iter()
+            .chain(a.iter())
+            .chain(b.iter())
+            .all(|x| x.is_finite()));
     }
 
     /// The frame pole misses every mesh vertex and edge, so its jump stays

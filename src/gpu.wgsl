@@ -297,8 +297,140 @@ fn icotable_interpolate(lv: IcotableLevel, base: u32, dir_a: vec3<f32>, dir_b: v
     return icotable_value(u_min - log(sum) / beta);
 }
 
+/// HalfTurn's relative orientation of table coordinates, as orient.rs
+/// half_turn_relative: F(a) R_z(ω) R_x(π) F(b)⁻¹.
+fn icotable_half_turn_relative(omega: f32, a: vec3<f32>, b: vec3<f32>) -> vec4<f32> {
+    let half_turn = vec4<f32>(cos(0.5 * omega), sin(0.5 * omega), 0.0, 0.0);
+    return icotable_qmul(icotable_qmul(icotable_frame(a), half_turn), icotable_qconj(icotable_frame(b)));
+}
+
+/// Tangent `e` at unit `s` carried along the shortest arc to unit `d`, as
+/// orient.rs carry_tangent.
+fn icotable_carry_tangent(s: vec3<f32>, d: vec3<f32>, e: vec3<f32>) -> vec3<f32> {
+    return e - (s + d) * (dot(e, d) / (1.0 + dot(s, d)));
+}
+
+/// ω at each vertex pair of faces `fa`, `fb`: relative orientation `q`
+/// carried from unit (a, b) along the shortest arcs, read in the vertices'
+/// frames, as orient.rs half_turn_transported_omegas (ωᵢⱼ = ωᵢ₀ − δⱼ).
+fn icotable_transported_omegas(
+    lv: IcotableLevel, fa: IcotableFace, fb: IcotableFace, q: vec4<f32>, a: vec3<f32>, b: vec3<f32>,
+) -> array<f32, 9> {
+    // Frames computed here rather than packed per vertex: no faster on Metal.
+    let x_axis = vec3<f32>(1.0, 0.0, 0.0);
+    var y: array<vec3<f32>, 3>;
+    for (var j = 0u; j < 3u; j++) {
+        let w = icotable_vertex(lv, fb.vertices[j]);
+        y[j] = icotable_carry_tangent(w, b, icotable_rotate(icotable_frame(w), x_axis));
+    }
+    let v = icotable_rotate(q, y[0]);
+    var delta: vec3<f32>;
+    for (var j = 0u; j < 3u; j++) {
+        delta[j] = atan2(dot(b, cross(y[0], y[j])), dot(y[0], y[j]));
+    }
+    var omegas: array<f32, 9>;
+    for (var i = 0u; i < 3u; i++) {
+        let u = icotable_vertex(lv, fa.vertices[i]);
+        let x = icotable_carry_tangent(u, a, icotable_rotate(icotable_frame(u), x_axis));
+        let phase = atan2(dot(a, cross(x, v)), dot(x, v));
+        for (var j = 0u; j < 3u; j++) { omegas[i * 3u + j] = phase - delta[j]; }
+    }
+    return omegas;
+}
+
+/// Energy of slab `slab` at a vertex pair of the level its R slice uses.
+fn icotable_slab_value(slab: u32, n_v: u32, a: u32, b: u32) -> f32 {
+    let at = icotable_word(ICOTABLE_H_SLABS) + 2u * slab;
+    let kind = icotable_word(at) & ICOTABLE_KIND_MASK;
+    if kind == ICOTABLE_KIND_REPULSIVE { return ICOTABLE_REPULSIVE; }
+    if kind == ICOTABLE_KIND_SCALAR { return bitcast<f32>(icotable_word(at + 1u)); }
+    return icotable_mesh_value(icotable_word(at + 1u), n_v, a, b);
+}
+
+struct IcotableBracket { lo: u32, hi: u32, t: f32 }
+
+/// The ω bins either side of `x`, within one turn of zero, and the upper
+/// one's weight, as transport.rs
+/// omega_bracket: the seam's gap is its own, and no snap onto a bin.
+fn icotable_omega_bracket(x: f32, step: f32, inv_step: f32, n_omega: u32) -> IcotableBracket {
+    // Within one turn of zero: one add or subtract wraps it.
+    let wrapped = select(select(x, x - ICOTABLE_TAU, x >= ICOTABLE_TAU), x + ICOTABLE_TAU, x < 0.0);
+    let lo = min(u32(wrapped * inv_step), n_omega - 1u);
+    let start = f32(lo) * step;
+    let last = lo + 1u == n_omega;
+    let t = select((wrapped - start) * inv_step, (wrapped - start) / (ICOTABLE_TAU - start), last);
+    return IcotableBracket(lo, (lo + 1u) % n_omega, clamp(t, 0.0, 1.0));
+}
+
+/// A running Boltzmann sum: Σ w·e^{−β(u − u_min)} over the samples so far,
+/// rescaled as the minimum falls. Streaming keeps the 18 samples out of a
+/// private array, which Metal spills to memory.
+struct IcotableSum { u_min: f32, sum: f32 }
+
+/// `acc` plus sample `u` at weight `w`. Zero weights are skipped, as an
+/// unweighted well overflows exp, and walls add nothing.
+fn icotable_add(acc: IcotableSum, w: f32, u: f32, beta: f32) -> IcotableSum {
+    if !(w > 0.0) || u >= ICOTABLE_REPULSIVE { return acc; }
+    if u < acc.u_min {
+        return IcotableSum(u, acc.sum * exp(-beta * (acc.u_min - u)) + w);
+    }
+    return IcotableSum(acc.u_min, acc.sum + w * exp(-beta * (u - acc.u_min)));
+}
+
+fn icotable_finish(acc: IcotableSum, beta: f32) -> IcotableValue {
+    if !(acc.sum > 0.0) { return icotable_repulsive(); }
+    return icotable_value(acc.u_min - log(acc.sum) / beta);
+}
+
+/// HalfTurn lookup of relative orientation `q` with unit directions (a, b),
+/// as adaptive.rs transported (see transport.rs): each vertex pair reads its
+/// transported ω between the two bracketing bins, and the 18 samples combine
+/// with Boltzmann weighting.
+fn icotable_lookup_half_turn(r: f32, q: vec4<f32>, dir_a: vec3<f32>, dir_b: vec3<f32>, beta: f32) -> IcotableValue {
+    let rmin = icotable_header_f32(ICOTABLE_H_RMIN);
+    if !(r >= rmin && r <= icotable_header_f32(ICOTABLE_H_RMAX)) { return IcotableValue(0.0, 0u); }
+    let n_omega = icotable_word(ICOTABLE_H_N_OMEGA);
+    let step = icotable_header_f32(ICOTABLE_H_OMEGA_STEP);
+    let inv_step = 1.0 / step;
+    let ri = min(u32((r - rmin) / icotable_header_f32(ICOTABLE_H_DR) + 0.5), icotable_word(ICOTABLE_H_N_R) - 1u);
+    let base = ri * n_omega;
+    let level = icotable_word(icotable_word(ICOTABLE_H_SLICE_LEVELS) + ri);
+    var acc = IcotableSum(ICOTABLE_REPULSIVE, 0.0);
+    if level == ICOTABLE_NO_LEVEL {
+        // No mesh: slabs don't vary with direction; ω in a's own frame.
+        let s = icotable_qmul(icotable_qmul(icotable_qconj(icotable_frame(dir_a)), q), icotable_frame(dir_b));
+        let x = icotable_rotate(s, vec3<f32>(1.0, 0.0, 0.0));
+        let br = icotable_omega_bracket(atan2(x.y, x.x), step, inv_step, n_omega);
+        acc = icotable_add(acc, 1.0 - br.t, icotable_slab_value(base + br.lo, 0u, 0u, 0u), beta);
+        acc = icotable_add(acc, br.t, icotable_slab_value(base + br.hi, 0u, 0u, 0u), beta);
+        return icotable_finish(acc, beta);
+    }
+    let lv = icotable_level(level);
+    let fa = icotable_face(lv, dir_a);
+    let fb = icotable_face(lv, dir_b);
+    let omegas = icotable_transported_omegas(lv, fa, fb, q, dir_a, dir_b);
+    for (var i = 0u; i < 3u; i++) {
+        for (var j = 0u; j < 3u; j++) {
+            let w = fa.bary[i] * fb.bary[j];
+            if w > 0.0 {
+                let br = icotable_omega_bracket(omegas[i * 3u + j], step, inv_step, n_omega);
+                let va = fa.vertices[i];
+                let vb = fb.vertices[j];
+                acc = icotable_add(acc, w * (1.0 - br.t), icotable_slab_value(base + br.lo, lv.n_vertices, va, vb), beta);
+                acc = icotable_add(acc, w * br.t, icotable_slab_value(base + br.hi, lv.n_vertices, va, vb), beta);
+            }
+        }
+    }
+    return icotable_finish(acc, beta);
+}
+
 /// Table energy at (r, ω, dir_a, dir_b) with Boltzmann weighting at `beta`.
 fn icotable_lookup(r: f32, omega: f32, dir_a: vec3<f32>, dir_b: vec3<f32>, beta: f32) -> IcotableValue {
+    if icotable_word(ICOTABLE_H_EXCHANGE) == ICOTABLE_EXCHANGE_HALF_TURN {
+        let a = normalize(dir_a);
+        let b = normalize(dir_b);
+        return icotable_lookup_half_turn(r, icotable_half_turn_relative(omega, a, b), a, b, beta);
+    }
     let slab = icotable_slab(r, omega);
     if slab < 0 { return IcotableValue(0.0, 0u); }
     let at = icotable_word(ICOTABLE_H_SLABS) + 2u * u32(slab);
@@ -468,10 +600,12 @@ fn icotable_pair_energy(separation: vec3<f32>, q_a: vec4<f32>, q_b: vec4<f32>, b
             icotable_rotate(icotable_qconj(q_a), separation), q_a,
             icotable_rotate(icotable_qconj(q_b), -separation), q_b,
         );
-        let p = icotable_inverse_orient_half_turn(
-            select(separation, -separation, swap), select(q_a, q_b, swap), select(q_b, q_a, swap),
-        );
-        return icotable_lookup(p.r, p.omega, p.dir_a, p.dir_b, beta);
+        let q1 = select(q_a, q_b, swap);
+        let q2 = select(q_b, q_a, swap);
+        let p = icotable_inverse_orient_half_turn(select(separation, -separation, swap), q1, q2);
+        // The relative orientation itself, not ω: no frame at the query
+        // directions enters the transported stencil.
+        return icotable_lookup_half_turn(p.r, icotable_qmul(icotable_qconj(q1), q2), p.dir_a, p.dir_b, beta);
     }
     let forward = icotable_ordered(separation, q_a, q_b, beta);
     if exchange == ICOTABLE_EXCHANGE_NONE { return forward; }
