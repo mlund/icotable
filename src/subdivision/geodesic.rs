@@ -7,7 +7,7 @@
 
 use std::f64::consts::PI;
 
-use super::MeshData;
+use super::{spherical_triangle_area, MeshData};
 use crate::vertex::Vertex;
 use crate::Vector3;
 use anyhow::{Context, Result};
@@ -100,18 +100,13 @@ pub(crate) fn build_mesh(n_div: usize) -> MeshData {
     builder.add_indices(&ico.get_all_indices());
     let adjacency: Vec<Vec<usize>> = builder.finish().iter().map(|n| n.to_vec()).collect();
 
-    let mut vertices: Vec<[f64; 3]> = points
-        .iter()
-        .map(|p| {
-            let v = Vector3::new(p.x as f64, p.y as f64, p.z as f64).normalize();
-            [v.x, v.y, v.z]
-        })
-        .collect();
+    let unit = unit_points(points);
+    let mut vertices: Vec<[f64; 3]> = unit.iter().map(|v| [v.x, v.y, v.z]).collect();
     let mut neighbors: Vec<Vec<u16>> = adjacency
         .iter()
         .map(|nbrs| nbrs.iter().map(|&i| i as u16).collect())
         .collect();
-    let mut weights = weights_from_adjacency(points, &adjacency);
+    let mut weights = weights_from_adjacency(&unit, &adjacency);
 
     // BFS reorder for search-locator (FaceGrid) cache locality. Geodesic-specific:
     // schemes with a closed-form locator (lattice) keep their natural order instead.
@@ -140,52 +135,43 @@ pub fn make_weights(icosphere: &IcoSphere) -> Vec<f64> {
     let mut builder = AdjacencyBuilder::new(points.len());
     builder.add_indices(&icosphere.get_all_indices());
     let adjacency: Vec<Vec<usize>> = builder.finish().iter().map(|n| n.to_vec()).collect();
-    weights_from_adjacency(points, &adjacency)
+    weights_from_adjacency(&unit_points(points), &adjacency)
 }
 
-/// Voronoi solid-angle weights (normalized so uniform = 1.0) from prebuilt adjacency.
-fn weights_from_adjacency(points: &[Vec3A], adjacency: &[Vec<usize>]) -> Vec<f64> {
+/// hexasphere's f32 points as f64 unit vectors: the mesh's vertices, and
+/// what its weights are measured on.
+fn unit_points(points: &[Vec3A]) -> Vec<Vector3> {
+    points
+        .iter()
+        .map(|p| Vector3::new(p.x as f64, p.y as f64, p.z as f64).normalize())
+        .collect()
+}
+
+/// Voronoi solid-angle weights (normalized so uniform = 1.0) from prebuilt
+/// adjacency (each vertex's neighbors in fan order). In f64: f32 spherical
+/// excess cancels badly on small triangles, and the sum drifted ~1e-4 off
+/// 4π by level 6.
+fn weights_from_adjacency(points: &[Vector3], adjacency: &[Vec<usize>]) -> Vec<f64> {
     let mut weights = Vec::with_capacity(points.len());
     for (i, neighbors) in adjacency.iter().enumerate() {
-        let mut area = spherical_face_area(
-            &points[i],
-            &points[*neighbors.first().unwrap()],
-            &points[*neighbors.last().unwrap()],
-        );
-        for j in 0..neighbors.len() - 1 {
-            area +=
-                spherical_face_area(&points[i], &points[neighbors[j]], &points[neighbors[j + 1]]);
-        }
+        let area: f64 = neighbors
+            .iter()
+            .circular_tuple_windows()
+            .map(|(&j, &k)| spherical_triangle_area(&points[i], &points[j], &points[k]))
+            .sum();
         weights.push(area / 3.0);
     }
     debug_assert_eq!(weights.len(), points.len());
 
     let total_area = weights.iter().sum::<f64>();
-    debug_assert!((total_area - UNIT_SPHERE_AREA).abs() < 1e-4);
+    debug_assert!(
+        (total_area - UNIT_SPHERE_AREA).abs() < 1e-10,
+        "{total_area}"
+    );
 
     let ideal_vertex_area = UNIT_SPHERE_AREA / points.len() as f64;
     weights.iter_mut().for_each(|w| *w /= ideal_vertex_area);
     weights
-}
-
-/// Spherical face area via spherical excess.
-///
-/// See <https://en.wikipedia.org/wiki/Spherical_trigonometry>
-#[allow(non_snake_case)]
-fn spherical_face_area(a: &Vec3A, b: &Vec3A, c: &Vec3A) -> f64 {
-    debug_assert!(a.is_normalized());
-    debug_assert!(b.is_normalized());
-    debug_assert!(c.is_normalized());
-
-    let angle = |u: &Vec3A, v: &Vec3A, w: &Vec3A| {
-        let vu = u - v * v.dot(*u);
-        let vw = w - v * v.dot(*w);
-        vu.angle_between(vw)
-    };
-    let A = angle(b, a, c);
-    let B = angle(c, b, a);
-    let C = angle(a, c, b);
-    (A + B + C) as f64 - PI
 }
 
 #[cfg(test)]
@@ -212,24 +198,30 @@ mod tests {
 
     #[test]
     fn test_spherical_face_area_octant() {
-        let [a, b, c] = [
-            Vec3A::new(1.0, 0.0, 0.0),
-            Vec3A::new(0.0, 1.0, 0.0),
-            Vec3A::new(0.0, 0.0, 1.0),
-        ];
-        let area = spherical_face_area(&a, &b, &c);
-        assert_relative_eq!(area, UNIT_SPHERE_AREA / 8.0, epsilon = 1e-6);
+        let area = spherical_triangle_area(&Vector3::x(), &Vector3::y(), &Vector3::z());
+        assert_relative_eq!(area, UNIT_SPHERE_AREA / 8.0, epsilon = 1e-14);
+    }
+
+    /// The weights tile the sphere: Σ area = 4π at every level, to f64
+    /// precision. f32 spherical excess drifted past 1e-4 by level 6.
+    #[test]
+    fn weights_cover_the_sphere_at_every_level() {
+        for level in 0..=10 {
+            let mesh = build_mesh(level);
+            let n = mesh.weights.len() as f64;
+            let total = mesh.weights.iter().sum::<f64>() * UNIT_SPHERE_AREA / n;
+            assert!(
+                (total - UNIT_SPHERE_AREA).abs() < 1e-10,
+                "level {level}: {total}"
+            );
+        }
     }
 
     /// The BFS reorder must carry each vertex's weight with it (issue #1).
     #[test]
     fn reordered_mesh_keeps_each_vertex_weight() {
         let mesh = build_mesh(3);
-        let points: Vec<Vec3A> = mesh
-            .vertices
-            .iter()
-            .map(|v| Vec3A::new(v[0] as f32, v[1] as f32, v[2] as f32))
-            .collect();
+        let points: Vec<Vector3> = mesh.vertices.iter().map(|&v| Vector3::from(v)).collect();
         let adjacency: Vec<Vec<usize>> = mesh
             .neighbors
             .iter()
@@ -237,7 +229,7 @@ mod tests {
             .collect();
         let expected = weights_from_adjacency(&points, &adjacency);
         for (w, e) in mesh.weights.iter().zip(&expected) {
-            assert_relative_eq!(*w, *e, epsilon = 1e-4);
+            assert_relative_eq!(*w, *e, epsilon = 1e-12);
         }
     }
 }
