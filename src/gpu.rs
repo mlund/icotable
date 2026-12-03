@@ -15,9 +15,10 @@
 //! Word layout: a header (`HEADER_LEN` words, see the `H_*` indices), one
 //! slab record of two words per (R, ω) slab, the tail records, then one
 //! level record of `LEVEL_LEN` words per mesh level (scheme tag first),
-//! followed by the levels' locator data: a geodesic level's grid arrays and
-//! vertex positions (f32 bits), or a lattice level's per-master-face vertex
-//! ids (its classifier geometry is WGSL constants).
+//! followed by the levels' locator data: a geodesic level's per-cell vertex
+//! and face lists, face records (ids and edge normals as f32 bits) and vertex
+//! positions (f32 bits), or a lattice level's per-master-face vertex ids (its
+//! classifier geometry is WGSL constants).
 //! Energies hold the mesh slab energies, indexed by slab offsets as on the
 //! CPU: one f32 per word, or two f16 per word (low half first). They are u32
 //! because two f16 stored as one f32 can read back as a NaN or a flushed
@@ -103,6 +104,7 @@ pub fn wgsl() -> String {
         ("EXCHANGE_TWO_ORDERS", EXCHANGE_TWO_ORDERS),
         ("EXCHANGE_HALF_TURN", EXCHANGE_HALF_TURN),
         ("SCHEME_GEODESIC", subdivision::GPU_SCHEME_GEODESIC),
+        ("FACE_LEN", subdivision::GPU_FACE_LEN as u32),
         ("SCHEME_LATTICE", subdivision::GPU_SCHEME_LATTICE),
     ];
     let mut prelude: String = constants
@@ -630,22 +632,31 @@ mod tests {
         assert_matches_cpu(&table);
     }
 
-    /// Invariant: the GPU lattice locator stays in range and agrees with the
-    /// CPU where f32 classification is least sure: on lattice vertices,
-    /// master-face edges and corners, and sub-triangle boundaries, each also
-    /// nudged off by about an f32 ulp.
-    #[test]
-    fn lattice_boundaries_match_the_cpu() {
-        let table = anisotropic_table_with(Subdivision::Lattice, 1e-9);
+    /// Invariant: the GPU locator stays in range and agrees with the CPU
+    /// where f32 classification is least sure: on vertices, edges (lattice
+    /// master-face and sub-triangle; geodesic face edges) and cube-map seams
+    /// (the geodesic grid's cell borders), each also nudged off by about an
+    /// f32 ulp.
+    fn assert_boundaries_match_cpu(subdivision: Subdivision) {
+        use rand::{Rng, SeedableRng};
+        let table = anisotropic_table_with(subdivision, 1e-9);
         let level = table.levels.last().unwrap();
         let vertices: Vec<Vector3> = level.vertices.iter().map(|&v| Vector3::from(v)).collect();
         let mut dirs = Vec::new();
         for (i, v) in vertices.iter().enumerate() {
             dirs.push(*v);
             for &n in &level.neighbors[i] {
-                // Edge midpoints: sub-triangle and master-face edges.
                 dirs.push((v + vertices[n as usize]).normalize());
             }
+        }
+        // Cube-map seams: two equal-magnitude components.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        for _ in 0..200 {
+            let a: f64 = rng.gen_range(0.2..1.0);
+            let b: f64 = rng.gen_range(-1.0..1.0);
+            let s = if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
+            dirs.push(Vector3::new(a, s * a, b).normalize());
+            dirs.push(Vector3::new(b, a, -s * a).normalize());
         }
         let nudges = [
             Vector3::zeros(),
@@ -662,14 +673,12 @@ mod tests {
         assert_cases_match_cpu(&table, &cases);
     }
 
-    /// Invariant: near an icosahedron corner, where f32 noise can put a
-    /// direction outside two edges of the first candidate face at once, the
-    /// GPU still picks a face containing it.
-    #[test]
-    fn lattice_corner_clouds_match_the_cpu() {
+    /// Invariant: near an icosahedron corner (level 0's vertices in both
+    /// schemes), where f32 noise can put a direction outside several faces'
+    /// edges at once, the GPU still picks a face containing it.
+    fn assert_corner_clouds_match_cpu(subdivision: Subdivision) {
         use rand::{Rng, SeedableRng};
-        let table = anisotropic_table_with(Subdivision::Lattice, 1e-9);
-        // Level 0 of the lattice is the 12 icosahedron corners.
+        let table = anisotropic_table_with(subdivision, 1e-9);
         let corners: Vec<Vector3> = table.levels[0]
             .vertices
             .iter()
@@ -687,6 +696,26 @@ mod tests {
             }
         }
         assert_cases_match_cpu(&table, &cases);
+    }
+
+    #[test]
+    fn lattice_boundaries_match_the_cpu() {
+        assert_boundaries_match_cpu(Subdivision::Lattice);
+    }
+
+    #[test]
+    fn lattice_corner_clouds_match_the_cpu() {
+        assert_corner_clouds_match_cpu(Subdivision::Lattice);
+    }
+
+    #[test]
+    fn geodesic_boundaries_match_the_cpu() {
+        assert_boundaries_match_cpu(Subdivision::Geodesic);
+    }
+
+    #[test]
+    fn geodesic_corner_clouds_match_the_cpu() {
+        assert_corner_clouds_match_cpu(Subdivision::Geodesic);
     }
 
     #[test]
@@ -1127,6 +1156,55 @@ mod tests {
             &[query(7.0, 1.0, x, y, 0.4), query(3.0, 1.0, x, y, 0.4)],
         );
         assert_eq!(results, [(2.5, false), (0.0, false)]);
+    }
+
+    /// As `zero_weight_vertices_do_not_shift_the_minimum`, at every vertex:
+    /// with -300 off the diagonal and 0 on it, (a, b) = (v_i, v_i) must read
+    /// 0 on CPU and GPU. A ~1e-17 (CPU) or ~1e-6 (GPU f32) weight on a
+    /// neighbour lets the -300 well dominate the Boltzmann average.
+    #[test]
+    fn every_vertex_weighs_only_itself() {
+        let mut cpu = anisotropic_table(1e-9);
+        let slab = 2 * cpu.n_omega; // r = 7
+        let SlabResolution::Mesh { level, .. } = cpu.slab_res[slab] else {
+            panic!("slab should be a mesh")
+        };
+        let lv = &cpu.levels[level as usize];
+        let n = lv.n_vertices;
+        let verts: Vec<Vector3> = lv.vertices.iter().map(|&v| Vector3::from(v)).collect();
+        let base = cpu.slab_offsets[slab] as usize;
+        for i in 0..n {
+            for j in 0..n {
+                cpu.data[base + i * n + j] = if i == j { 0.0 } else { -300.0 };
+            }
+        }
+        let cpu_bad: Vec<(usize, f64)> = verts
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i, cpu.lookup_boltzmann(7.0, 0.0, v, v, 0.4).energy))
+            .filter(|&(_, e)| e.abs() > 1e-3)
+            .collect();
+        let gpu_bad: Vec<(usize, f32)> = match runner() {
+            None => Vec::new(),
+            Some(gpu) => {
+                let queries: Vec<Query> =
+                    verts.iter().map(|&v| query(7.0, 0.0, v, v, 0.4)).collect();
+                gpu.run(&GpuTable::new(&cpu).unwrap(), &queries)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (e, _))| (i, e))
+                    .filter(|&(_, e)| e.abs() > 1e-2)
+                    .collect()
+            }
+        };
+        assert!(
+            cpu_bad.is_empty() && gpu_bad.is_empty(),
+            "of {n}: cpu {} bad e.g. {:?}; gpu {} bad e.g. {:?}",
+            cpu_bad.len(),
+            &cpu_bad[..cpu_bad.len().min(3)],
+            gpu_bad.len(),
+            &gpu_bad[..gpu_bad.len().min(3)]
+        );
     }
 
     /// At a mesh vertex the other face vertices weigh nothing; a deep well
