@@ -192,10 +192,13 @@ impl EdgeFace {
 // pack writes 3 ids, then 9 normal components.
 const _: () = assert!(crate::subdivision::GPU_FACE_LEN == 12);
 
-/// Relative weights at or below this are rounding (~1e-15 here) and become
-/// exactly 0: `boltzmann::combine` skips only zero weights, so a 1e-17 left
-/// on a deep well would dominate a lookup on a vertex or edge.
-const WEIGHT_SNAP: f64 = 1e-12;
+/// Radians. A direction this close to an edge's plane is on it to f64
+/// resolution (~1e-16), so the opposite weight becomes exactly 0:
+/// `boltzmann::combine` skips only zero weights, and a rounding residue on a
+/// deep well would dominate a lookup on a vertex or edge. Judged by angle,
+/// not weight size, so a small genuine weight (which a deep well can also
+/// make dominant) survives. The GPU's ICOTABLE_EDGE_SNAP is the f32 twin.
+const EDGE_SNAP: f64 = 1e-14;
 
 /// Cells are padded by this (in gnomonic units) when binning faces, so
 /// rounding in `cell_index`, f32 on the GPU, never sends a direction to a
@@ -434,10 +437,20 @@ impl FaceGrid {
                 }
             }
         }
-        let sum: f64 = best_d.iter().map(|x| x.max(0.0)).sum();
-        let d = best_d.map(|x| if x > WEIGHT_SNAP * sum { x } else { 0.0 });
+        let face = &faces[best];
+        let d: [f64; 3] = std::array::from_fn(|k| {
+            let n = face.n[k];
+            let n2 = n[0].mul_add(n[0], n[1].mul_add(n[1], n[2] * n[2]));
+            let x = best_d[k];
+            // x / |n| is the sine of dir's angle to the opposite edge's plane.
+            if x > 0.0 && x * x > EDGE_SNAP * EDGE_SNAP * n2 * dir.norm_squared() {
+                x
+            } else {
+                0.0
+            }
+        });
         let inv = 1.0 / (d[0] + d[1] + d[2]);
-        (faces[best].face.map(usize::from), d.map(|x| x * inv))
+        (face.face.map(usize::from), d.map(|x| x * inv))
     }
 
     /// Appends this grid to the GPU buffers (see [`crate::gpu`] for the

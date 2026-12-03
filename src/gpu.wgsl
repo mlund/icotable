@@ -8,6 +8,8 @@
 // gpu.rs from its own definitions.
 
 const ICOTABLE_TAU: f32 = 6.283185307179586;
+/// Radians: below f32 resolution of a unit direction (see icotable_locate).
+const ICOTABLE_EDGE_SNAP: f32 = 2e-7;
 
 /// Energy in the table's units, plus a flag: 1 for a repulsive (forbidden)
 /// configuration, else 0. Out of the table's R range gives (0, 0), as on the
@@ -121,10 +123,16 @@ fn icotable_locate(lv: IcotableLevel, dir: vec3<f32>) -> IcotableFace {
         if m >= 0.0 { break; }
     }
     let ids = vec3<u32>(icotable_word(best_at), icotable_word(best_at + 1u), icotable_word(best_at + 2u));
-    // As the CPU's WEIGHT_SNAP, at f32 noise (~1e-6): exact zeros on
-    // vertices and edges, which the Boltzmann sum skips.
-    let pos = max(best_d, vec3<f32>(0.0));
-    let d = select(vec3<f32>(0.0), pos, pos > vec3<f32>(1e-5 * (pos.x + pos.y + pos.z)));
+    // Exact zeros on vertices and edges, which the Boltzmann sum skips: a
+    // weight is zeroed only when `dir` is within f32 resolution of the
+    // opposite edge's plane (angle d_k/|n_k|), so a small genuine weight,
+    // which a deep well can make dominant, survives.
+    let len = vec3<f32>(
+        length(icotable_face_normal(best_at + 3u)),
+        length(icotable_face_normal(best_at + 6u)),
+        length(icotable_face_normal(best_at + 9u)),
+    );
+    let d = select(vec3<f32>(0.0), best_d, best_d > ICOTABLE_EDGE_SNAP * len);
     return IcotableFace(ids, d / (d.x + d.y + d.z));
 }
 

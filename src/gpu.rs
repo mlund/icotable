@@ -1207,6 +1207,54 @@ mod tests {
         );
     }
 
+    /// A small but genuine weight survives on the GPU: just off a vertex,
+    /// toward a neighbour holding a deep well, the well still dominates the
+    /// Boltzmann average as on the CPU. (Off-diagonal −300, diagonal 0, as
+    /// `every_vertex_weighs_only_itself`; `a` is `t` of the way to a
+    /// neighbour, `b` is on the vertex.)
+    #[test]
+    fn near_vertex_deep_well_matches_the_cpu() {
+        let mut cpu = anisotropic_table(1e-9);
+        let slab = 2 * cpu.n_omega; // r = 7
+        let SlabResolution::Mesh { level, .. } = cpu.slab_res[slab] else {
+            panic!("slab should be a mesh")
+        };
+        let lv = &cpu.levels[level as usize];
+        let n = lv.n_vertices;
+        let verts: Vec<Vector3> = lv.vertices.iter().map(|&v| Vector3::from(v)).collect();
+        let neighbors = lv.neighbors.clone();
+        let base = cpu.slab_offsets[slab] as usize;
+        for i in 0..n {
+            for j in 0..n {
+                cpu.data[base + i * n + j] = if i == j { 0.0 } else { -300.0 };
+            }
+        }
+        let mut cases = Vec::new();
+        for (i, nbrs) in neighbors.iter().enumerate() {
+            for &j in nbrs {
+                for t in [5e-6, 5e-5] {
+                    let a = verts[i].lerp(&verts[j as usize], t).normalize();
+                    cases.push((a, verts[i]));
+                }
+            }
+        }
+        let expected: Vec<f64> = cases
+            .iter()
+            .map(|(a, b)| cpu.lookup_boltzmann(7.0, 0.0, a, b, 0.4).energy)
+            .collect();
+        // Weight t on the well: E ≈ −300 − ln(t)/β, so the CPU keeps it too.
+        assert!(expected.iter().all(|&e| e < -200.0), "CPU dropped a weight");
+        let Some(gpu) = runner() else { return };
+        let queries: Vec<Query> = cases
+            .iter()
+            .map(|&(a, b)| query(7.0, 0.0, a, b, 0.4))
+            .collect();
+        let results = gpu.run(&GpuTable::new(&cpu).unwrap(), &queries);
+        for (u, (e, _)) in expected.iter().zip(results) {
+            assert!((e as f64 - u).abs() < 0.5, "gpu {e} vs cpu {u}");
+        }
+    }
+
     /// At a mesh vertex the other face vertices weigh nothing; a deep well
     /// there must not shift the f32 exponentials into underflow.
     #[test]
