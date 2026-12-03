@@ -255,6 +255,8 @@ pub(crate) struct FaceGrid {
     cell_faces: Vec<EdgeFace>,
     /// Vertex positions for nearest-vertex distance computation.
     vertices: Vec<[f64; 3]>,
+    /// Lazy HalfTurn frame axes per vertex, for transported lookups.
+    axes: OnceLock<Vec<Vector3>>,
 }
 
 impl FaceGrid {
@@ -382,7 +384,16 @@ impl FaceGrid {
             face_offsets,
             cell_faces,
             vertices: vertices.to_vec(),
+            axes: OnceLock::new(),
         }
+    }
+
+    /// `dir`'s located face with its vertices' positions and HalfTurn axes.
+    pub(crate) fn stencil(&self, dir: &Vector3) -> crate::transport::Stencil {
+        let axes = self
+            .axes
+            .get_or_init(|| crate::orient::vertex_axes(&self.vertices));
+        crate::transport::Stencil::new(self.locate(dir), &self.vertices, axes)
     }
 
     /// Resolve a direction (any length) to its grid cell index.
@@ -958,8 +969,60 @@ impl<T: num_traits::Float + Into<f64>> Table6DFlat<T> {
         Some((base, face_a, bary_a, face_b, bary_b))
     }
 
+    fn is_half_turn(&self) -> bool {
+        self.metadata
+            .as_ref()
+            .is_some_and(|m| m.point_group.twist() == Twist::HalfTurn)
+    }
+
+    /// HalfTurn lookup: the pose transported to each vertex pair, interpolated
+    /// between ω bins (see [`crate::transport`]).
+    fn transported(
+        &self,
+        r: f64,
+        q: &crate::UnitQuaternion,
+        dir_a: &Vector3,
+        dir_b: &Vector3,
+        beta: Option<f64>,
+    ) -> Interpolated {
+        if r < self.rmin || r > self.rmax {
+            return Interpolated::exact(0.0);
+        }
+        let ri = (((r - self.rmin) / self.dr + 0.5) as usize).min(self.n_r.saturating_sub(1));
+        let n = self.n_vertices;
+        let grid = self
+            .locator
+            .get_or_init(|| FaceGrid::new(&self.vertices, &self.neighbors));
+        let value = |oi: usize, va: usize, vb: usize| {
+            self.data[((ri * self.n_omega + oi) * n + va) * n + vb].into()
+        };
+        crate::transport::lookup(
+            q,
+            (dir_a, &grid.stencil(dir_a)),
+            (dir_b, &grid.stencil(dir_b)),
+            (self.omega_step, self.n_omega),
+            value,
+            beta,
+        )
+    }
+
     /// Lookup value by nearest R/ω bin and barycentric interpolation on icospheres.
     pub(crate) fn lookup(&self, r: f64, omega: f64, dir_a: &Vector3, dir_b: &Vector3) -> f64 {
+        if self.is_half_turn() {
+            return self
+                .transported(
+                    r,
+                    &crate::orient::half_turn_relative(
+                        omega,
+                        &dir_a.normalize(),
+                        &dir_b.normalize(),
+                    ),
+                    dir_a,
+                    dir_b,
+                    None,
+                )
+                .energy;
+        }
         let (base, face_a, bary_a, face_b, bary_b) = match self.resolve_bins(r, omega, dir_a, dir_b)
         {
             Some(v) => v,
@@ -990,6 +1053,15 @@ impl<T: num_traits::Float + Into<f64>> Table6DFlat<T> {
         beta: f64,
     ) -> Interpolated {
         debug_assert!(beta > 0.0, "beta must be positive, got {beta}");
+        if self.is_half_turn() {
+            return self.transported(
+                r,
+                &crate::orient::half_turn_relative(omega, &dir_a.normalize(), &dir_b.normalize()),
+                dir_a,
+                dir_b,
+                Some(beta),
+            );
+        }
         let (base, face_a, bary_a, face_b, bary_b) = match self.resolve_bins(r, omega, dir_a, dir_b)
         {
             Some(v) => v,
@@ -1020,6 +1092,18 @@ impl<T: num_traits::Float> crate::lookup::TabulatedInteraction for Table6DFlat<T
 }
 
 impl<T: num_traits::Float + Into<f64>> crate::lookup::Lookup6D for Table6DFlat<T> {
+    fn interpolate_relative(
+        &self,
+        r: f64,
+        q: &crate::UnitQuaternion,
+        dir_a: &Vector3,
+        dir_b: &Vector3,
+        beta: Option<f64>,
+    ) -> Interpolated {
+        debug_assert!(self.is_half_turn(), "a HalfTurn table's lookup");
+        self.transported(r, q, dir_a, dir_b, beta)
+    }
+
     fn interpolate(
         &self,
         r: f64,
@@ -2245,6 +2329,44 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         save_bincode(&table, file.path()).unwrap();
         assert!(Table6DFlat::<f32>::load(file.path()).is_err());
+    }
+
+    /// Invariant: a flat HalfTurn lookup is continuous through the frame pole
+    /// −p, as the adaptive one is (see lookup.rs). The data vary with ω, so a
+    /// lookup that ignored the frame's turn there would jump.
+    #[test]
+    fn half_turn_is_continuous_through_the_frame_pole() {
+        use crate::orient::{ring_dirs, FRAME_AXIS};
+        let mut table = make_analytic_table(42);
+        let n = table.n_vertices;
+        let vertices = table.vertices.clone();
+        for (k, u) in table.data.iter_mut().enumerate() {
+            let (oi, vi, vj) = (k / (n * n) % table.n_omega, k / n % n, k % n);
+            let (a, b) = (Vector3::from(vertices[vi]), Vector3::from(vertices[vj]));
+            *u = (oi as f64 + a.x + b.x + a.y * b.y) as f32;
+        }
+        table.metadata = Some(TableMetadata {
+            point_group: PointGroup::ExchangeHalfTurn,
+            ..Default::default()
+        });
+        let q_b = nalgebra::UnitQuaternion::from_euler_angles(1.7, 0.2, -2.9);
+        let energies: Vec<f64> = ring_dirs(-Vector3::from(FRAME_AXIS), 1e-9, 24)
+            .into_iter()
+            .map(|a| {
+                let (r, omega, dir_a, dir_b) = Twist::HalfTurn.inverse_orient(
+                    &(a * 6.0),
+                    &nalgebra::UnitQuaternion::identity(),
+                    &q_b,
+                );
+                table.lookup_boltzmann(r, omega, &dir_a, &dir_b, 1.0).energy
+            })
+            .collect();
+        let (lo, hi) = energies
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &e| {
+                (lo.min(e), hi.max(e))
+            });
+        assert!(hi - lo < 1e-6, "{lo}..{hi}");
     }
 
     fn small_flat(point_group: PointGroup) -> Table6DFlat<f32> {

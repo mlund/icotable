@@ -36,3 +36,7 @@ tempfile = "3"
 [[bench]]
 name = "locate"
 harness = false
+
+[[bench]]
+name = "pair_energy"
+harness = false

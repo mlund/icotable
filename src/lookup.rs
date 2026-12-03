@@ -53,6 +53,23 @@ pub trait Lookup6D: TabulatedInteraction {
         beta: Option<f64>,
     ) -> Interpolated;
 
+    /// On a HalfTurn table, [`Self::interpolate`] from B's orientation
+    /// relative to A, `q` = Q_a⁻¹Q_b, rather than ω: it reads no frame at
+    /// (a, b), so `pair_energy` passes it straight through. The default
+    /// converts to ω.
+    #[doc(hidden)]
+    fn interpolate_relative(
+        &self,
+        r: f64,
+        q: &UnitQuaternion,
+        dir_a: &Vector3,
+        dir_b: &Vector3,
+        beta: Option<f64>,
+    ) -> Interpolated {
+        let omega = crate::orient::half_turn_omega(q, dir_a, dir_b);
+        self.interpolate(r, omega, dir_a, dir_b, beta)
+    }
+
     /// The free energy of [`Self::interpolate`].
     fn lookup(
         &self,
@@ -107,9 +124,14 @@ pub trait Lookup6D: TabulatedInteraction {
         if twist == Twist::HalfTurn {
             // Exchange only swaps the directions, and the slab is symmetric:
             // one lookup in a canonical body order, the same bits either way.
-            let (r, omega, dir_a, dir_b) =
-                crate::orient::canonical_half_turn(separation, q_a, q_b);
-            return PairEnergy::single(self.interpolate(r, omega, &dir_a, &dir_b, Some(beta)));
+            let (r, q, dir_a, dir_b) = crate::orient::canonical_half_turn(separation, q_a, q_b);
+            return PairEnergy::single(self.interpolate_relative(
+                r,
+                &q,
+                &dir_a,
+                &dir_b,
+                Some(beta),
+            ));
         }
         let forward = ordered(separation, q_a, q_b);
         let reverse = ordered(&-separation, q_b, q_a);
@@ -246,8 +268,13 @@ mod tests {
     /// Each entry is the energy of the poses `orient` builds for it, as a scan
     /// fills a table, so both lookup orders describe one configuration.
     fn table(point_group: PointGroup) -> crate::Table6DAdaptive<f32> {
+        table_at(point_group, 2)
+    }
+
+    /// As [`table`], interpolated on a geodesic mesh of `n_div`.
+    fn table_at(point_group: PointGroup, n_div: usize) -> crate::Table6DAdaptive<f32> {
         let omega_step = std::f64::consts::TAU / 64.0;
-        let mut builder = AdaptiveBuilder::new(RMIN, RMAX, 1.0, omega_step, 2, 1e-9, SCAN_BETA);
+        let mut builder = AdaptiveBuilder::new(RMIN, RMAX, 1.0, omega_step, n_div, 1e-9, SCAN_BETA);
         let twist = point_group.twist();
         for ri in 0..builder.n_r() {
             let r = builder.r_value(ri);
@@ -332,6 +359,172 @@ mod tests {
         }
     }
 
+    /// Fixed lab orientations, body A's direction to B on a ring of `k`
+    /// azimuths at angle `theta` about `centre`: the poses of every path into
+    /// `centre` at that distance.
+    fn ring_poses(
+        centre: Vector3,
+        theta: f64,
+        k: usize,
+    ) -> Vec<(Vector3, UnitQuaternion, UnitQuaternion)> {
+        let poses = [
+            (UnitQuaternion::from_euler_angles(0.3, -1.1, 2.0), UnitQuaternion::from_euler_angles(-0.7, 0.4, 1.3)),
+            (UnitQuaternion::from_euler_angles(2.2, 0.9, -0.4), UnitQuaternion::from_euler_angles(0.1, -2.5, 0.8)),
+            (UnitQuaternion::identity(), UnitQuaternion::from_euler_angles(1.7, 0.2, -2.9)),
+        ];
+        poses
+            .iter()
+            .flat_map(|&(q_a, q_b)| {
+                crate::orient::ring_dirs(centre, theta, k)
+                    .into_iter()
+                    .map(move |a| (q_a.transform_vector(&a) * 6.0, q_a, q_b))
+            })
+            .collect()
+    }
+
+    /// Invariant: a HalfTurn lookup is continuous through the frame pole −p,
+    /// where ω's frame jumps: every path in reaches one value, at every mesh
+    /// level, and that value nears the exact energy as the mesh refines.
+    /// (Without transport the paths disagree by ~15 kT at any level.)
+    #[test]
+    fn half_turn_is_continuous_through_the_frame_pole() {
+        let p = -Vector3::from(crate::orient::FRAME_AXIS);
+        let mut errors = Vec::new();
+        for n_div in [1, 3] {
+            let t = table_at(PointGroup::ExchangeHalfTurn, n_div);
+            let mut worst_error = 0.0f64;
+            for theta in [1e-9, 1e-6] {
+                let rings = ring_poses(p, theta, 24);
+                for ring in rings.chunks(24) {
+                    let e: Vec<f64> = ring
+                        .iter()
+                        .map(|(s, q_a, q_b)| t.pair_energy(s, q_a, q_b, SCAN_BETA).energy)
+                        .collect();
+                    let (lo, hi) = e
+                        .iter()
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| {
+                            (lo.min(x), hi.max(x))
+                        });
+                    // The ring spans 2θ, over which the energy may vary by its slope.
+                    assert!(
+                        hi - lo < 1e3 * theta + 1e-7,
+                        "n_div {n_div}, θ {theta}: {lo}..{hi}"
+                    );
+                    let (s, q_a, q_b) = &ring[0];
+                    worst_error = worst_error.max((e[0] - exact(s, q_a, q_b)).abs());
+                }
+            }
+            errors.push(worst_error);
+        }
+        assert!(
+            errors[1] < errors[0],
+            "error at −p doesn't fall with refinement: {errors:?}"
+        );
+    }
+
+    /// Directions needn't be unit length, on either twist.
+    #[test]
+    fn lookup_ignores_direction_length() {
+        for pg in [PointGroup::Exchange, PointGroup::ExchangeHalfTurn] {
+            let t = table(pg);
+            let a = Vector3::new(0.3, -0.5, 0.8).normalize();
+            let b = Vector3::new(-0.6, 0.2, 0.4).normalize();
+            let e1 = t.interpolate(6.0, 1.3, &a, &b, Some(SCAN_BETA)).energy;
+            let e2 = t
+                .interpolate(6.0, 1.3, &(a * 2.0), &(b * 0.5), Some(SCAN_BETA))
+                .energy;
+            assert_relative_eq!(e1, e2, epsilon = 1e-9);
+        }
+    }
+
+    /// Invariant: a HalfTurn lookup is continuous in ω, across every bin edge
+    /// and the 2π seam: turning B about the separation in 1e-4 rad steps never
+    /// jumps, where a nearest-bin read would by up to the bins' difference.
+    #[test]
+    fn half_turn_is_continuous_in_omega() {
+        let t = table(PointGroup::ExchangeHalfTurn);
+        let (sep, q_a, q_b) = random_pose(&mut rand::rngs::StdRng::seed_from_u64(4), 6.0);
+        let axis = nalgebra::Unit::new_normalize(sep);
+        let n = (std::f64::consts::TAU / 1e-4) as usize;
+        let energy = |k: usize| {
+            let turn = UnitQuaternion::from_axis_angle(&axis, k as f64 * 1e-4);
+            t.pair_energy(&sep, &q_a, &(turn * q_b), SCAN_BETA).energy
+        };
+        let mut previous = energy(0);
+        for k in 1..=n {
+            let e = energy(k);
+            assert!(
+                (e - previous).abs() < 1e-2,
+                "jump {previous} → {e} at step {k}"
+            );
+            previous = e;
+        }
+    }
+
+    /// Invariant: transport changes nothing on the grid. A pose built from
+    /// vertex directions and a bin's own ω reads that entry exactly.
+    #[test]
+    fn half_turn_reads_grid_nodes_exactly() {
+        let t = table(PointGroup::ExchangeHalfTurn);
+        let level = t.mesh_level_at_r(1).unwrap();
+        let n = level.n_vertices;
+        let dirs: Vec<Vector3> = level.vertices.iter().map(|&v| Vector3::from(v)).collect();
+        let r = RMIN + 1.0;
+        let slab = t.n_omega; // ri = 1, oi = 0
+        for oi in [0, 1, 17, t.n_omega - 1] {
+            let omega = oi as f64 * t.omega_step;
+            let base = t.slab_offsets[slab + oi] as usize;
+            for (i, j) in [(0, 1), (3, 7), (7, 3), (2, 2), (5, n - 1)] {
+                let (q_a, q_b, sep) = Twist::HalfTurn.orient(r, omega, &dirs[i], &dirs[j]);
+                let stored: f64 = t.data[base + i * n + j].into();
+                let e = t.pair_energy(&sep, &q_a, &q_b, SCAN_BETA).energy;
+                assert_relative_eq!(e, stored, epsilon = 1e-6);
+            }
+        }
+    }
+
+    /// Between a repulsive ω bin and a finite one, the wall takes its share
+    /// of the weight and nothing else: u − ln(1 − t)/β, rising to the wall.
+    #[test]
+    fn half_turn_interpolates_against_a_repulsive_bin() {
+        let omega_step = std::f64::consts::TAU / 8.0;
+        let mut builder = AdaptiveBuilder::new(RMIN, RMAX, 1.0, omega_step, 1, 1e-9, SCAN_BETA);
+        for ri in 0..builder.n_r() {
+            let n = builder.current_n_vertices();
+            for oi in 0..builder.n_omega() {
+                let u = if oi == 1 { 1e4 } else { 2.0 };
+                builder.set_slab(ri, oi, &vec![u; n * n]);
+            }
+            builder.finish_r_slice(ri);
+        }
+        let mut t = builder.build();
+        t.metadata = Some(TableMetadata {
+            point_group: PointGroup::ExchangeHalfTurn,
+            ..Default::default()
+        });
+        assert!(matches!(
+            t.slab_res[1],
+            crate::adaptive::SlabResolution::Repulsive
+        ));
+        // Mesh vertices, where transport turns ω by nothing.
+        let level = &t.levels[0];
+        let (a, b) = (
+            Vector3::from(level.vertices[2]),
+            Vector3::from(level.vertices[7]),
+        );
+        for frac in [0.0, 0.25, 0.5, 0.9] {
+            let e = t
+                .interpolate(RMIN, frac * omega_step, &a, &b, Some(SCAN_BETA))
+                .energy;
+            assert_relative_eq!(e, 2.0 - (1.0 - frac).ln() / SCAN_BETA, epsilon = 1e-6);
+        }
+        // On the wall's own bin, rounding leaves ~1e-15 of weight beside it.
+        let at_wall = t
+            .interpolate(RMIN, omega_step, &a, &b, Some(SCAN_BETA))
+            .energy;
+        assert!(at_wall > 30.0, "{at_wall}");
+    }
+
     /// The convention's whole path: generate a table in the twist its point
     /// group names, serialize and reload it, place grid entries' poses with
     /// the reloaded table's own `twist()`, and read them back: the pose maps to
@@ -394,9 +587,18 @@ mod tests {
     /// along every path; the table can pick a different twist bin on each.
     fn fixed_pose_approach(t: &Table6DAdaptive<f32>, centre: Vector3, theta: f64) -> (f64, f64) {
         let poses = [
-            (UnitQuaternion::from_euler_angles(0.3, -1.1, 2.0), UnitQuaternion::from_euler_angles(-0.7, 0.4, 1.3)),
-            (UnitQuaternion::from_euler_angles(2.2, 0.9, -0.4), UnitQuaternion::from_euler_angles(0.1, -2.5, 0.8)),
-            (UnitQuaternion::identity(), UnitQuaternion::from_euler_angles(1.7, 0.2, -2.9)),
+            (
+                UnitQuaternion::from_euler_angles(0.3, -1.1, 2.0),
+                UnitQuaternion::from_euler_angles(-0.7, 0.4, 1.3),
+            ),
+            (
+                UnitQuaternion::from_euler_angles(2.2, 0.9, -0.4),
+                UnitQuaternion::from_euler_angles(0.1, -2.5, 0.8),
+            ),
+            (
+                UnitQuaternion::identity(),
+                UnitQuaternion::from_euler_angles(1.7, 0.2, -2.9),
+            ),
         ];
         let (mut sum, mut worst, mut n) = (0.0f64, 0.0f64, 0);
         for (q_a, q_b) in &poses {
@@ -412,14 +614,14 @@ mod tests {
     }
 
     /// Approaching each convention's poles with the bodies' orientations
-    /// fixed, within 0.2 rad. HalfTurn's one pole at −p is worse than either
-    /// of legacy's at ±z, which this test bounds, peak against peak: worst
-    /// error under 1.5×, mean under 2×. At ±z HalfTurn stays below legacy.
+    /// fixed, within 0.2 rad. Transport leaves HalfTurn no pole: at its frame
+    /// pole −p the error is a generic direction's, and at ±z below legacy's.
     #[test]
     fn half_turn_fixed_pose_approach_to_the_poles() {
         let legacy = table(PointGroup::Exchange);
         let half = table(PointGroup::ExchangeHalfTurn);
         let p = -Vector3::from(crate::orient::FRAME_AXIS);
+        let generic = Vector3::new(0.7, 0.1, -0.7).normalize();
         let peak = |t: &Table6DAdaptive<f32>, centre: Vector3| {
             [1e-4, 1e-2, 0.05, 0.2]
                 .map(|theta| fixed_pose_approach(t, centre, theta))
@@ -430,18 +632,32 @@ mod tests {
         let legacy_mean = at_z.iter().map(|((m, _), _)| *m).fold(0.0, f64::max);
         let legacy_worst = at_z.iter().map(|((_, w), _)| *w).fold(0.0, f64::max);
         let (mean, worst) = peak(&half, p);
-        assert!(worst < 1.5 * legacy_worst, "worst {worst} vs legacy {legacy_worst}");
-        assert!(mean < 2.0 * legacy_mean, "mean {mean} vs legacy {legacy_mean}");
+        let (generic_mean, generic_worst) = peak(&half, generic);
+        assert!(
+            worst < 1.5 * generic_worst,
+            "worst {worst} vs generic {generic_worst}"
+        );
+        assert!(
+            mean < 1.5 * generic_mean,
+            "mean {mean} vs generic {generic_mean}"
+        );
+        assert!(
+            mean < 0.2 * legacy_mean,
+            "mean {mean} vs legacy {legacy_mean}"
+        );
+        assert!(
+            worst < 0.2 * legacy_worst,
+            "worst {worst} vs legacy {legacy_worst}"
+        );
         for ((_, lw), (_, w)) in at_z {
             assert!(w < lw, "at ±z HalfTurn worst {w} vs legacy {lw}");
         }
     }
 
     /// Where each convention's frame poles are, sweeping body A's direction
-    /// around a centre against the exact energy. HalfTurn has no pole at ±z,
-    /// unlike legacy. Its one pole −p raises the error over about half a
-    /// radian, as legacy's two do, to a peak this test bounds at twice
-    /// legacy's.
+    /// around a centre against the exact energy. Legacy's ±z raise the
+    /// error; HalfTurn's frame pole −p doesn't, since transport keeps any
+    /// frame at the query out of the lookup.
     #[test]
     fn half_turn_pole_sweeps() {
         let legacy = table(PointGroup::Exchange);
@@ -455,10 +671,19 @@ mod tests {
             assert!(pole_sweep_error(&legacy, c, 0.05) > 3.0 * baseline, "legacy pole at {c:?}");
         }
         let at_pole = pole_sweep_error(&half, p, 0.05);
-        let legacy_pole = pole_sweep_error(&legacy, -Vector3::z(), 0.05);
-        assert!(at_pole < 2.0 * legacy_pole, "−p {at_pole} vs legacy −z {legacy_pole}");
-        let (off_pole, off_generic) = (pole_sweep_error(&half, p, 1.0), pole_sweep_error(&half, generic, 1.0));
-        assert!(off_pole < 1.5 * off_generic, "a radian from −p: {off_pole} vs {off_generic}");
+        let at_generic = pole_sweep_error(&half, generic, 0.05);
+        assert!(
+            at_pole < 1.5 * at_generic,
+            "−p {at_pole} vs generic {at_generic}"
+        );
+        let (off_pole, off_generic) = (
+            pole_sweep_error(&half, p, 1.0),
+            pole_sweep_error(&half, generic, 1.0),
+        );
+        assert!(
+            off_pole < 1.5 * off_generic,
+            "a radian from −p: {off_pole} vs {off_generic}"
+        );
     }
 
     /// Over all poses one HalfTurn lookup is no further from the exact energy

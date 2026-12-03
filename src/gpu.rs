@@ -13,12 +13,14 @@
 //! ```
 //!
 //! Word layout: a header (`HEADER_LEN` words, see the `H_*` indices), one
-//! slab record of two words per (R, ω) slab, the tail records, then one
+//! slab record of two words per (R, ω) slab, each R slice's mesh level (for
+//! HalfTurn's transported stencil), the tail records, then one
 //! level record of `LEVEL_LEN` words per mesh level (scheme tag first),
 //! followed by the levels' locator data: a geodesic level's per-cell vertex
 //! and face lists, face records (ids and edge normals as f32 bits) and vertex
 //! positions (f32 bits), or a lattice level's per-master-face vertex ids (its
-//! classifier geometry is WGSL constants).
+//! classifier geometry is WGSL constants); then, for HalfTurn's transport,
+//! every level's vertex positions followed by their frame axes (f32 bits).
 //! Energies hold the mesh slab energies, indexed by slab offsets as on the
 //! CPU: one f32 per word, or two f16 per word (low half first). They are u32
 //! because two f16 stored as one f32 can read back as a NaN or a flushed
@@ -26,8 +28,10 @@
 //!
 //! The lookup runs in f32. It agrees with the CPU except in rare edge cases:
 //! directions within ~1e-3 rad of a body's −z axis (where ω is ill-defined
-//! and the anti-parallel branch differs), R or ω within an f32 ulp of a bin
-//! edge, and near-ties between nearest vertices.
+//! and the anti-parallel branch differs), R within an f32 ulp of a bin edge,
+//! near-ties between nearest vertices, and on HalfTurn tables ω within ~1e-5
+//! rad of a bin beside one many kT deeper: f32's ~1e-6 rad noise in ω is
+//! amplified by e^{βΔu} there (kT at Δu = 20 kT and 1e-6 rad).
 
 use crate::adaptive::{SlabResolution, Table6DAdaptive};
 use crate::{subdivision, PointGroup};
@@ -60,7 +64,9 @@ const EXCHANGE_TWO_ORDERS: u32 = 1;
 const EXCHANGE_HALF_TURN: u32 = 2;
 /// 1 when energies are packed as f16 pairs.
 const H_HALF: usize = 11;
-const HEADER_LEN: usize = 12;
+/// Start of one word per R slice: its mesh level, for HalfTurn's transport.
+const H_SLICE_LEVELS: usize = 12;
+const HEADER_LEN: usize = 13;
 const TAIL_LEN: usize = 3;
 /// Highest tail power the GPU evaluates (one multiply each).
 const MAX_TAIL_POWER: u32 = 32;
@@ -92,6 +98,7 @@ pub fn wgsl() -> String {
         ("H_N_TAIL", H_N_TAIL as u32),
         ("H_EXCHANGE", H_EXCHANGE as u32),
         ("H_HALF", H_HALF as u32),
+        ("H_SLICE_LEVELS", H_SLICE_LEVELS as u32),
         ("TAIL_LEN", TAIL_LEN as u32),
         ("LEVEL_LEN", LEVEL_LEN as u32),
         ("KIND_REPULSIVE", KIND_REPULSIVE),
@@ -198,11 +205,15 @@ impl GpuTable {
         for (res, &offset) in table.slab_res.iter().zip(&table.slab_offsets) {
             words.extend(slab_record(res, offset));
         }
+        words[H_SLICE_LEVELS] = words.len() as u32;
+        words.extend((0..table.n_r).map(|ri| u32::from(table.slice_level(ri))));
         write_metadata(&mut words, table)?;
         words[H_LEVELS] = words.len() as u32;
         let levels_start = words.len();
-        words.resize(levels_start + LEVEL_LEN * table.levels.len(), 0);
-        for (i, level) in table.levels.iter().enumerate() {
+        // A table without a mesh gets transport's fixed fallback level.
+        let levels = table.transport_levels();
+        words.resize(levels_start + LEVEL_LEN * levels.len(), 0);
+        for (i, level) in levels.iter().enumerate() {
             let record = level.gpu_pack(&mut words)?;
             let at = levels_start + LEVEL_LEN * i;
             words[at..at + LEVEL_LEN].copy_from_slice(&record);
@@ -1015,10 +1026,8 @@ mod tests {
         }
     }
 
-    /// The GPU's f32 frame agrees with the CPU's around the HalfTurn pole −p
-    /// and ±z: deterministic rings of A directions down to 1e-3 rad, where
-    /// f32 rounding turns the frame by about 1e-4 rad. ω sits mid-bin, since
-    /// the ω lookup is nearest-bin.
+    /// The GPU agrees with the CPU around the HalfTurn pole −p and ±z:
+    /// deterministic rings of A directions down to 1e-3 rad.
     #[test]
     fn half_turn_pole_rings_match_the_cpu() {
         use crate::Twist;
@@ -1080,18 +1089,20 @@ mod tests {
         assert_pairs_match_cpu(&table, &pairs, 0.4);
     }
 
-    /// Agreement holds to 1e-5 rad from −p even with ω near a bin edge.
-    /// Closer, the f32 frame's error (about 6e-8/θ rad) can tip ω into the
-    /// neighbouring nearest bin on the GPU only: a 1e-12 sr cap, accepted.
+    /// Agreement holds to 1e-7 rad from −p, ω near a bin edge: the pair path
+    /// hands the shader Q_a⁻¹Q_b, so no f32 frame at the query enters.
     #[test]
-    fn half_turn_matches_the_cpu_to_1e5_rad_of_the_pole() {
+    fn half_turn_matches_the_cpu_at_the_pole() {
         use crate::Twist;
         let table = half_turn_table(Subdivision::Lattice);
         let p = -Vector3::from(crate::orient::FRAME_AXIS);
         let step = std::f64::consts::FRAC_PI_4;
         let mut pairs = Vec::new();
-        for theta in [1e-5f64, 3e-5] {
-            for (k, a) in crate::orient::ring_dirs(p, theta, 48).into_iter().enumerate() {
+        for theta in [1e-7f64, 1e-5, 3e-5] {
+            for (k, a) in crate::orient::ring_dirs(p, theta, 48)
+                .into_iter()
+                .enumerate()
+            {
                 let b = Vector3::new(0.6, -0.3, 0.74).normalize();
                 let omega = step * ((k % 8) as f64 + 0.5) + if k % 2 == 0 { 0.02 } else { -0.02 };
                 let (q_a, q_b, sep) = Twist::HalfTurn.orient(7.0, omega, &a, &b);
@@ -1205,6 +1216,212 @@ mod tests {
             gpu_bad.len(),
             &gpu_bad[..gpu_bad.len().min(3)]
         );
+    }
+
+    /// Beside an ω bin 20 kT deeper the Boltzmann interpolant is steepest,
+    /// so nothing may snap ω onto a bin there: no jump, no dropped weight.
+    /// Walking ω off a bin toward the well, the CPU falls steadily, and the
+    /// GPU matches it up to f32's ω noise: it lies between the CPU's energies
+    /// 1e-6 rad either side. Offsets straddle the 2e-6 rad snap this replaces.
+    #[test]
+    fn half_turn_deep_omega_well_survives_beside_a_bin() {
+        use crate::lookup::Lookup6D;
+        use crate::Twist;
+        use rand::{Rng, SeedableRng};
+        let step = std::f64::consts::TAU / 8.0;
+        // The well above bin 0, or below it across the 2π seam.
+        let cases = [Subdivision::Lattice, Subdivision::Geodesic]
+            .into_iter()
+            .flat_map(|s| [(s, 1usize, 1.0f64), (s, 7, -1.0)]);
+        for (subdivision, well_bin, sign) in cases {
+            let table = with_point_group(
+                table_with(subdivision, 1e-9, |_, omega, a, b| {
+                    let well = if (omega - well_bin as f64 * step).abs() < 1e-9 {
+                        -20.0
+                    } else {
+                        0.0
+                    };
+                    well + 0.1 * (a.x + b.x)
+                }),
+                crate::PointGroup::ExchangeHalfTurn,
+            );
+            let lv = table.mesh_level_at_r(2).unwrap();
+            let (a, b) = (
+                Vector3::from(lv.vertices[3]),
+                Vector3::from(lv.vertices[11]),
+            );
+            let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+            let turn = crate::UnitQuaternion::from_scaled_axis(Vector3::from_fn(|_, _| {
+                rng.gen_range(-2.0..2.0)
+            }));
+            let pose = |omega: f64| {
+                let (q_a, q_b, sep) = Twist::HalfTurn.orient(7.0, omega, &a, &b);
+                (turn * sep, turn * q_a, turn * q_b)
+            };
+            let cpu = |d: f64| {
+                let (sep, q_a, q_b) = pose(sign * d);
+                table.pair_energy(&sep, &q_a, &q_b, 1.0).energy
+            };
+            let offsets = [0.0, 2e-7, 5e-7, 1e-6, 1.5e-6, 2.5e-6, 5e-6, 1e-4, 1e-2];
+            let energies: Vec<f64> = offsets.iter().map(|&d| cpu(d)).collect();
+            assert!(energies.windows(2).all(|e| e[1] < e[0]), "{energies:?}");
+            assert!(
+                energies[4] < energies[0] - 5.0,
+                "the well's weight: {energies:?}"
+            );
+            let Some(gpu) = runner_with(PAIR_MAIN) else {
+                return;
+            };
+            let pairs: Vec<Pair> = offsets.iter().map(|&d| pose(sign * d)).collect();
+            let packed = GpuTable::new(&table).unwrap();
+            for (&d, (e, _)) in offsets
+                .iter()
+                .zip(gpu_pair_energies(&gpu, &packed, &pairs, 1.0))
+            {
+                let (hi, lo) = (cpu(d - 1e-6), cpu(d + 1e-6));
+                let e = e as f64;
+                assert!(
+                    (lo - 1e-3..=hi + 1e-3).contains(&e),
+                    "{subdivision:?} well {well_bin}, d {d:e}: GPU {e}, CPU {lo}..{hi}"
+                );
+            }
+        }
+    }
+
+    const BRACKET_MAIN: &str = "
+        @compute @workgroup_size(64)
+        fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+            let i = id.x;
+            if 4u * i >= arrayLength(&out) { return; }
+            // Keep the table bindings the runner sets.
+            _ = words[0];
+            _ = energies[0];
+            let q = queries[i];
+            let br = icotable_omega_bracket(q.x, q.y, 1.0 / q.y, u32(q.z));
+            out[4u * i] = f32(br.lo);
+            out[4u * i + 1u] = f32(br.hi);
+            out[4u * i + 2u] = br.w_lo;
+            out[4u * i + 3u] = br.w_hi;
+        }
+    ";
+
+    /// The shader's ω bracket keeps a small weight on either side of a bin,
+    /// across the 2π seam too, where 2π + ω in f32 would round ω away, and
+    /// on the bin itself gives that bin all the weight.
+    #[test]
+    fn omega_bracket_keeps_small_weights_at_the_seam() {
+        let Some(gpu) = runner_with(BRACKET_MAIN) else {
+            return;
+        };
+        let step = std::f32::consts::TAU / 8.0;
+        let xs = [-2e-7f32, -1e-30, 0.0, 2e-7, step - 2e-7, step];
+        let packed: Vec<f32> = xs.iter().flat_map(|&x| [x, step, 8.0, 0.0]).collect();
+        let table =
+            GpuTable::new(&table_with(Subdivision::Lattice, 1e-9, |_, _, _, _| 0.0)).unwrap();
+        let out = gpu.run_raw(&table, &packed, xs.len(), 4);
+        let want = [
+            (7.0, 0.0, 2e-7 / step, 1.0),
+            (7.0, 0.0, 1e-30 / step, 1.0),
+            (0.0, 1.0, 1.0, 0.0),
+            (0.0, 1.0, 1.0, 2e-7 / step),
+            // f32 rounds step − 2e-7 to 1.79e-7 below the bin.
+            (0.0, 1.0, (step - xs[4]) / step, 1.0),
+            (1.0, 2.0, 1.0, 0.0),
+        ];
+        for ((x, got), w) in xs.iter().zip(out.chunks(4)).zip(want) {
+            assert_eq!((got[0], got[1]), (w.0, w.1), "x {x}");
+            for (g, e) in [(got[2], w.2), (got[3], w.3)] {
+                assert!(
+                    (g - e).abs() <= 1e-6 * e.max(1e-30) + 1e-7 * (e >= 0.5) as u8 as f32,
+                    "x {x}: {got:?}"
+                );
+            }
+        }
+    }
+
+    /// Exact grid nodes, at every ω bin including both sides of the seam,
+    /// read their stored entry on the GPU as on the CPU. The contrast between
+    /// bins is 5 kT: beside much deeper bins no f32 lookup can, as rounding
+    /// the pose to f32 alone moves ω ~1e-7 rad, worth kT there.
+    #[test]
+    fn half_turn_nodes_match_the_cpu() {
+        use crate::Twist;
+        let step = std::f64::consts::TAU / 8.0;
+        let table = with_point_group(
+            table_with(Subdivision::Lattice, 1e-9, |_, omega, a, b| {
+                -5.0 * ((omega / step).round() as i32 % 2) as f64 + 0.1 * (a.x + b.x)
+            }),
+            crate::PointGroup::ExchangeHalfTurn,
+        );
+        let lv = table.mesh_level_at_r(2).unwrap();
+        let n = lv.n_vertices;
+        let pairs: Vec<Pair> = (0..8)
+            .flat_map(|oi| (0..20).map(move |k| (oi, k)))
+            .map(|(oi, k)| {
+                let (a, b) = (
+                    Vector3::from(lv.vertices[k % n]),
+                    Vector3::from(lv.vertices[(7 * k + 3) % n]),
+                );
+                let (q_a, q_b, sep) = Twist::HalfTurn.orient(7.0, oi as f64 * step, &a, &b);
+                (sep, q_a, q_b)
+            })
+            .collect();
+        assert_pairs_match_cpu(&table, &pairs, 1.0);
+    }
+
+    /// A table may hold no mesh at all, every slab scalar: lookups read the
+    /// scalars, on CPU and GPU, rather than a mesh level that isn't there.
+    #[test]
+    fn half_turn_without_a_mesh_reads_its_scalars() {
+        use crate::lookup::Lookup6D;
+        let mut table = with_point_group(
+            table_with(Subdivision::Lattice, 1e-9, |_, _, _, _| 2.5),
+            crate::PointGroup::ExchangeHalfTurn,
+        );
+        table.levels.clear();
+        // Still a valid table: it saves and loads.
+        let table = Table6DAdaptive::<f32>::from_bytes(&table.to_bytes().unwrap()).unwrap();
+        let pairs = random_pairs(200, 5.5, 10.0, 31);
+        for (sep, q_a, q_b) in &pairs {
+            approx::assert_relative_eq!(
+                table.pair_energy(sep, q_a, q_b, 1.0).energy,
+                2.5,
+                epsilon = 1e-12
+            );
+        }
+        assert_pairs_match_cpu(&table, &pairs, 1.0);
+    }
+
+    /// Without a mesh, scalars that vary with ω are still read through
+    /// transport (on a fixed fallback mesh), so the frame pole −p doesn't
+    /// return: every path in agrees, on CPU and GPU.
+    #[test]
+    fn half_turn_without_a_mesh_is_continuous_at_the_pole() {
+        use crate::lookup::Lookup6D;
+        let mut table = with_point_group(
+            table_with(Subdivision::Lattice, 1e-9, |_, omega, _, _| {
+                10.0 * omega.cos()
+            }),
+            crate::PointGroup::ExchangeHalfTurn,
+        );
+        table.levels.clear();
+        let p = -Vector3::from(crate::orient::FRAME_AXIS);
+        let q_b = crate::UnitQuaternion::from_euler_angles(1.7, 0.2, -2.9);
+        let pairs: Vec<Pair> = crate::orient::ring_dirs(p, 1e-9, 24)
+            .into_iter()
+            .map(|a| (a * 7.0, crate::UnitQuaternion::identity(), q_b))
+            .collect();
+        let energies: Vec<f64> = pairs
+            .iter()
+            .map(|(s, q_a, q_b)| table.pair_energy(s, q_a, q_b, 1.0).energy)
+            .collect();
+        let (lo, hi) = energies
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &e| {
+                (l.min(e), h.max(e))
+            });
+        assert!(hi - lo < 1e-6, "{lo}..{hi}");
+        assert_pairs_match_cpu(&table, &pairs, 1.0);
     }
 
     /// A small but genuine weight survives on the GPU: just off a vertex,
