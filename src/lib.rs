@@ -10,6 +10,7 @@
 /// Adaptive 3D and 6D tables and their builders.
 pub mod adaptive;
 mod boltzmann;
+pub mod companion;
 /// Portable, flat representations of angular tables for file I/O and fast lookup.
 pub mod flat;
 /// GPU (WGSL) port of the adaptive 6D lookup.
